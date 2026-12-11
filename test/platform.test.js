@@ -162,6 +162,9 @@ test('command lines: quoting, settings and changing folder in each shell', () =>
   assert.equal(platform.withPlatform('darwin', () => platform.quote("it's here")), `'it'\\''s here'`);
   assert.equal(platform.withPlatform('win32', () => platform.quote('C:\\My Projects\\a&b')), '"C:\\My Projects\\a&b"');
   assert.equal(platform.withPlatform('win32', () => platform.quote('C:\\plain\\path.txt')), 'C:\\plain\\path.txt');
+  // A word that ends in a backslash keeps its closing quote: "C:\\" is read back as C:\.
+  assert.equal(platform.withPlatform('win32', () => platform.quote('C:\\My Projects\\')), '"C:\\My Projects\\\\"');
+  assert.equal(platform.withPlatform('win32', () => platform.quote('say "hi" \\"there')), '"say \\"hi\\" \\\\\\"there"');
   assert.equal(platform.withPlatform('linux', () => platform.withSetting('PORT', 3000, 'npm start')), 'PORT=3000 npm start');
   assert.equal(platform.withPlatform('win32', () => platform.withSetting('PORT', 3000, 'npm start')), 'set "PORT=3000" && npm start');
   assert.equal(platform.withPlatform('win32', () => platform.inFolder('D:\\work', 'npm start')), 'cd /d D:\\work && npm start');

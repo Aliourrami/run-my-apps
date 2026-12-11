@@ -76,7 +76,10 @@ function quote(token, p = current()) {
   if (isWindows(p)) {
     // cmd.exe has no single quotes; double quotes keep spaces and & | < > ^ ( ) together.
     if (/^[A-Za-z0-9_@+=:,./\\-]+$/.test(text)) return text;
-    return `"${text.replace(/"/g, '\\"')}"`;
+    // Programs read \" as a quote mark inside the word, so backslashes that come right before
+    // a quote mark, or before the closing quote (C:\ for instance), are doubled.
+    const inner = text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1');
+    return `"${inner}"`;
   }
   if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(text)) return text;
   return `'${text.replace(/'/g, `'\\''`)}'`;
