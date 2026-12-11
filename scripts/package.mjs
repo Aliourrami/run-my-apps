@@ -1,7 +1,7 @@
 // Builds the double-clickable app into dist/ for the system it runs on. Run with: npm run package
 //   macOS    dist/Run My Apps-darwin-<arch>/Run My Apps.app
 //   Windows  dist/Run My Apps-win32-<arch>/Run My Apps.exe
-//   Linux    dist/Run My Apps-linux-<arch>/run-my-apps
+//   Linux    dist/run-my-apps-linux-<arch>/run-my-apps
 // Another system can be named for a try-out build (`npm run package -- linux`), but only a
 // build made on the system itself has been checked to start.
 import { packager } from '@electron/packager';
@@ -34,8 +34,9 @@ const perSystem = {
     icon: path.join(root, 'assets', 'icon.ico'),
     win32metadata: { FileDescription: 'Run My Apps', ProductName: 'Run My Apps' },
   },
-  // A name without spaces, as programs on Linux usually have.
-  linux: { executableName: 'run-my-apps' },
+  // No spaces in the folder or program name: Chromium on Linux cannot start its helper
+  // processes from a path with a space in it.
+  linux: { name: 'run-my-apps', executableName: 'run-my-apps' },
 };
 
 const [appPath] = await packager({
@@ -57,6 +58,7 @@ const program = {
   win32: path.join(appPath, 'Run My Apps.exe'),
   linux: path.join(appPath, 'run-my-apps'),
 }[platform];
+
 
 // Switch off the ways a finished Electron app can be turned into a general-purpose
 // program by whoever starts it, and make it refuse to load code from outside its own bundle.

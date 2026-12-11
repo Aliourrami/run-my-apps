@@ -8,7 +8,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const folder = path.join(root, 'dist', `Run My Apps-${process.platform}-${process.arch}`);
+const name = process.platform === 'linux' ? 'run-my-apps' : 'Run My Apps';
+const folder = path.join(root, 'dist', `${name}-${process.platform}-${process.arch}`);
 const app = {
   darwin: path.join(folder, 'Run My Apps.app'),
   win32: path.join(folder, 'Run My Apps.exe'),

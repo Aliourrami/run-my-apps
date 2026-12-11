@@ -108,11 +108,11 @@ The app's icon sits in the tray near the clock (it may be hidden behind the smal
 
 ### Linux
 
-The folder is named `Run My Apps-linux-x64` (or `-arm64`), and the program inside it is `run-my-apps`. Move the folder somewhere it can stay, then give its sandbox helper the rights it needs. This is the step an installer package would do for you; without it, most current Linux systems refuse to start the app rather than run it without its sandbox:
+The folder is named `run-my-apps-linux-x64` (or `-arm64`), and the program inside it is `run-my-apps`. Move the folder somewhere it can stay, in a place whose path has no spaces in it (the app cannot start from such a path on Linux). Then give its sandbox helper the rights it needs. This is the step an installer package would do for you; without it, most current Linux systems refuse to start the app rather than run it without its sandbox:
 
 ```bash
-sudo chown root:root "Run My Apps-linux-x64/chrome-sandbox"
-sudo chmod 4755 "Run My Apps-linux-x64/chrome-sandbox"
+sudo chown root:root run-my-apps-linux-x64/chrome-sandbox
+sudo chmod 4755 run-my-apps-linux-x64/chrome-sandbox
 ```
 
 Then start `./run-my-apps` from that folder. To have it in your applications menu, create `~/.local/share/applications/run-my-apps.desktop` with these lines, using the full path of the folder:
@@ -121,8 +121,8 @@ Then start `./run-my-apps` from that folder. To have it in your applications men
 [Desktop Entry]
 Type=Application
 Name=Run My Apps
-Exec=/full/path/to/Run My Apps-linux-x64/run-my-apps
-Icon=/full/path/to/Run My Apps-linux-x64/run-my-apps.png
+Exec=/full/path/to/run-my-apps-linux-x64/run-my-apps
+Icon=/full/path/to/run-my-apps-linux-x64/run-my-apps.png
 ```
 
 The app's icon sits in the tray, if your desktop has one. Ubuntu's desktop shows it; plain GNOME needs the "AppIndicator and KStatusNotifierItem Support" extension. Without a tray, open the app again from the menu to bring its window back.

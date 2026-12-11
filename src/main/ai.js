@@ -447,7 +447,7 @@ const KEY_FILES = [
   ['Cargo.toml', 1500], ['go.mod', 800], ['composer.json', 2500], ['Gemfile', 1500], ['pom.xml', 3000],
   ['build.gradle', 2500], ['build.gradle.kts', 2500], ['deno.json', 1500], ['deno.jsonc', 1500], ['mix.exs', 2000],
   ['pubspec.yaml', 1500], ['Package.swift', 2000], ['run.sh', 1500], ['start.sh', 1500], ['dev.sh', 1500],
-  [path.join('.claude', 'launch.json'), 2000],
+  ['.claude/launch.json', 2000],
 ];
 const SUB_FILES = [['package.json', 2500], ['requirements.txt', 1000], ['pyproject.toml', 1500], ['README.md', 1500]];
 const SKIP_LISTING = new Set(['.git', 'node_modules', '.DS_Store', '.venv', 'venv', '__pycache__', '.next', '.nuxt', 'dist', 'build', 'target', '.idea', '.vscode', 'vendor', 'Pods', '.dart_tool']);
@@ -479,8 +479,11 @@ function projectDigest(dir, budget = 22000) {
   }
   let out = `Files in the project (two levels):\n${lines.join('\n')}\n`;
 
+  // Names are written with / on every system, the way an AI expects to read them.
   const wanted = KEY_FILES.map(([name, max]) => [name, max]);
-  for (const sub of subDirs.slice(0, 12)) for (const [name, max] of SUB_FILES) wanted.push([path.join(sub, name), max]);
+  for (const sub of subDirs.slice(0, 12)) for (const [name, max] of SUB_FILES) wanted.push([`${sub}/${name}`, max]);
+  // README.md and readme.md are the same file on most Mac and Windows disks: include it once.
+  const seen = new Set();
   for (const [name, max] of wanted) {
     if (out.length >= budget) break;
     if (SECRET_FILE.test(path.basename(name))) continue;
@@ -488,6 +491,9 @@ function projectDigest(dir, budget = 22000) {
     let text = '';
     try {
       if (!fs.statSync(file).isFile() || fs.statSync(file).size > 2000000) continue;
+      const real = fs.realpathSync.native(file);
+      if (seen.has(real)) continue;
+      seen.add(real);
       text = fs.readFileSync(file, 'utf8');
     } catch { continue; }
     if (!text.trim() || text.includes('\u0000')) continue;

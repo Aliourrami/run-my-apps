@@ -431,7 +431,7 @@ test('a saved launch command that works outside the project is flagged for a sec
   const r = detectProject(dir);
   assert.equal(r.uncertain, true);
   assert.match(r.reason, /outside its folder/);
-  assert.equal(r.services[0].command, `cd ${platform.quote(path.resolve('/opt/somewhere-else'))} && node server.js`);
+  assert.equal(r.services[0].command, `cd ${platform.quote(path.resolve(dir, '/opt/somewhere-else'))} && node server.js`);
 });
 
 test('scanning a folder finds the new kinds too', async () => {

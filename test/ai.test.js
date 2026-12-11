@@ -208,6 +208,7 @@ test('the question for any AI carries the files that say how the project runs, a
   const q = ai.questionFor(dir);
   assert.match(q, /Project folder name: demo/);
   assert.match(q, /----- README\.md -----\n# Demo/);
+  assert.equal(q.split('# Demo').length, 2, 'the README is included once, however its name is written');
   assert.match(q, /----- package\.json -----/);
   assert.match(q, /----- backend\/requirements\.txt -----\nflask/);
   assert.match(q, /\n\.env\n/, 'the name of .env is listed, so the AI knows settings exist');
