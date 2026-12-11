@@ -6,6 +6,11 @@ const os = require('os');
 const path = require('path');
 const { detectProject, fillMissingCommand } = require('../src/main/detect');
 const { scanFolder } = require('../src/main/scan');
+const platform = require('../src/main/platform');
+
+// These are the recipes as they come out on a Mac, whichever system the tests run on.
+// The Windows and Linux forms are checked in platform.test.js.
+platform.force('darwin');
 
 /** Creates a folder from { 'relative/path': 'content' } and returns its path. */
 function fixture(name, files) {
@@ -426,7 +431,7 @@ test('a saved launch command that works outside the project is flagged for a sec
   const r = detectProject(dir);
   assert.equal(r.uncertain, true);
   assert.match(r.reason, /outside its folder/);
-  assert.match(r.services[0].command, /^cd \/opt\/somewhere-else && node server\.js$/);
+  assert.equal(r.services[0].command, `cd ${platform.quote(path.resolve('/opt/somewhere-else'))} && node server.js`);
 });
 
 test('scanning a folder finds the new kinds too', async () => {

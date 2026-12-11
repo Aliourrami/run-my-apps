@@ -15,8 +15,14 @@ concurrency:
 
 jobs:
   test:
-    runs-on: macos-latest
-    timeout-minutes: 15
+    name: Tests on ${{ matrix.os }}
+    strategy:
+      # One system failing should not hide how the others did.
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,3 +33,17 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+
+      # Build the app for this system, then check its safety switches and that it starts.
+      - run: npm run package
+      - name: Give the Linux build's sandbox helper the rights an installed copy has
+        if: runner.os == 'Linux'
+        run: |
+          sudo chown root:root dist/*/chrome-sandbox
+          sudo chmod 4755 dist/*/chrome-sandbox
+      - name: Check the built app
+        if: runner.os != 'Linux'
+        run: node scripts/smoke.mjs
+      - name: Check the built app (on a virtual screen)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a node scripts/smoke.mjs

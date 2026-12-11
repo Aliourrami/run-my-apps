@@ -8,6 +8,10 @@ const { AnsiParser } = require('../src/renderer/ansi');
 const { extractRecipe, toRecipe, explainFailure } = require('../src/main/ai');
 const { Store } = require('../src/main/store');
 const { buildMenu } = require('../src/main/tray');
+const platform = require('../src/main/platform');
+
+// The plain-words messages below are the ones a Mac shows ("on this Mac", "in Terminal").
+platform.force('darwin');
 
 const flatten = (tokens) => tokens.map((t) => (t.t === 'text' ? `${t.cls ? `<${t.cls}>` : ''}${t.text}` : `[${t.t}]`)).join('');
 
@@ -177,7 +181,8 @@ test('Store: the saved list is private to the user, and only web addresses are k
   const store = new Store(file);
   const web = store.upsert({ name: 'web', path: dir, url: 'http://localhost:3000', services: [{ command: 'x', env: { API_KEY: 'secret' } }] });
   const odd = store.upsert({ name: 'odd', path: dir, url: 'file:///etc/passwd', services: [{ command: 'x' }] });
-  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  // Windows keeps no such permission bits: there the file is private by living in the user's own profile folder.
+  if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.equal(web.url, 'http://localhost:3000');
   assert.equal(odd.url, '');
 });

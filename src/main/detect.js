@@ -1,10 +1,16 @@
 'use strict';
 // Works out how to run a project by looking at the files in its folder.
 // Nothing here executes project code: it only reads file names and small text files.
+// The commands come out in the form the system the app runs on understands
+// (for example `.venv/bin/python` on macOS and Linux, `.venv\\Scripts\\python.exe` on Windows).
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const platform = require('./platform');
+
+const { quote: shellQuote } = platform;
+const onWindows = () => platform.isWindows();
 
 const newId = () => crypto.randomBytes(5).toString('hex');
 
@@ -216,10 +222,11 @@ function findPythonEntry(dir, names) {
 
 // An existing virtual environment, whatever it is called; '.venv' when there is none yet.
 function findVenv(dir, names) {
-  const known = ['.venv', 'venv', 'env'].find((v) => exists(dir, v, 'bin', 'python'));
+  const python = platform.venvPythonParts();
+  const known = ['.venv', 'venv', 'env'].find((v) => exists(dir, v, ...python));
   if (known) return known;
   for (const name of names) {
-    if (exists(dir, name, 'pyvenv.cfg') && exists(dir, name, 'bin', 'python')) return name;
+    if (exists(dir, name, 'pyvenv.cfg') && exists(dir, name, ...python)) return name;
   }
   return '.venv';
 }
@@ -232,21 +239,22 @@ function detectPython(dir, names) {
   if (!hasReq && !hasPyproject && !hasManage && !hasPipfile) return null;
 
   const venv = findVenv(dir, names);
-  const py = `${venv}/bin/python`;
+  const py = platform.venvPython(venv);
+  const system = platform.systemPython();
   const pyproject = hasPyproject ? readText(path.join(dir, 'pyproject.toml')) : '';
   let setup = '';
   let setupCheck = '';
   // Without anything to install there is no virtual environment to build, so use the system Python.
-  let python = 'python3';
+  let python = system;
   if (names.has('uv.lock')) {
     // uv keeps the project's packages in .venv inside the folder.
-    setup = 'uv sync'; setupCheck = '.venv'; python = '.venv/bin/python';
+    setup = 'uv sync'; setupCheck = '.venv'; python = platform.venvPython('.venv');
   } else if (names.has('poetry.lock') || /^\[tool\.poetry\]/m.test(pyproject)) {
     setup = 'poetry install'; python = 'poetry run python';
   } else if (hasReq) {
-    setup = `python3 -m venv ${venv} && ${py} -m pip install -r requirements.txt`; setupCheck = venv; python = py;
+    setup = `${system} -m venv ${venv} && ${py} -m pip install -r requirements.txt`; setupCheck = venv; python = py;
   } else if (hasPyproject) {
-    setup = `python3 -m venv ${venv} && ${py} -m pip install -e .`; setupCheck = venv; python = py;
+    setup = `${system} -m venv ${venv} && ${py} -m pip install -e .`; setupCheck = venv; python = py;
   } else if (hasPipfile) {
     setup = 'pipenv install'; python = 'pipenv run python';
   }
@@ -339,6 +347,13 @@ function detectSwift(dir, names) {
   }
   const xcode = [...names].find((n) => n.endsWith('.xcworkspace')) || [...names].find((n) => n.endsWith('.xcodeproj'));
   if (xcode) {
+    if (!platform.isMac()) {
+      return {
+        type: 'xcode', framework: 'Xcode project', name: 'Xcode', command: '',
+        setup: '', setupCheck: '', port: null,
+        reason: 'This is an Xcode project, and Xcode only runs on a Mac', uncertain: true,
+      };
+    }
     return {
       type: 'xcode', framework: 'Xcode project', name: 'Xcode',
       command: `open -a Xcode "${xcode}"`,
@@ -415,7 +430,9 @@ function detectFlutter(dir, names) {
       reason: 'Found pubspec.yaml (Dart)', uncertain: !isDir(path.join(dir, 'bin')),
     };
   }
-  const device = names.has('macos') ? ' -d macos' : names.has('web') ? ' -d chrome' : '';
+  // A desktop build for this computer if the project has one, otherwise the web build.
+  const desktop = { darwin: 'macos', win32: 'windows', linux: 'linux' }[platform.current()] || 'linux';
+  const device = names.has(desktop) ? ` -d ${desktop}` : names.has('web') ? ' -d chrome' : '';
   return {
     type: 'flutter', framework: 'Flutter', name: 'Flutter', command: `flutter run${device}`,
     setup: 'flutter pub get', setupCheck: '.dart_tool', port: null,
@@ -428,7 +445,7 @@ function detectRuby(dir, names) {
   const gemfile = readText(path.join(dir, 'Gemfile'));
   if (exists(dir, 'bin', 'rails')) {
     return {
-      type: 'ruby', framework: 'Rails', name: 'Rails', command: 'bin/rails server',
+      type: 'ruby', framework: 'Rails', name: 'Rails', command: onWindows() ? 'ruby bin/rails server' : 'bin/rails server',
       setup: 'bundle install', setupCheck: '', port: 3000, reason: 'Found bin/rails', uncertain: false,
     };
   }
@@ -449,11 +466,33 @@ function detectRuby(dir, names) {
 
 // ---------------------------------------------------------------- Java, Kotlin, Android
 
+/** The build tool's own wrapper script kept in the project (./mvnw, .\\gradlew.bat), or null. */
+function wrapper(names, unix, windows) {
+  if (onWindows()) return names.has(windows) ? `.\\${windows}` : null;
+  return names.has(unix) ? `./${unix}` : null;
+}
+
+/** Opens a project folder in Android Studio. */
+function androidStudio() {
+  if (platform.isMac()) return { command: 'open -a "Android Studio" .', uncertain: false, reason: 'Opens the project in Android Studio, where you press Run' };
+  if (onWindows()) {
+    // `start` returns at once and leaves Android Studio open; this is where its installer puts it.
+    return {
+      command: 'start "" "%ProgramFiles%\\Android\\Android Studio\\bin\\studio64.exe" .', uncertain: false,
+      reason: 'Opens the project in Android Studio, where you press Run',
+    };
+  }
+  return {
+    command: 'android-studio .', uncertain: true,
+    reason: 'Opens the project in Android Studio, if its android-studio command is installed (the Snap package has one)',
+  };
+}
+
 function detectJava(dir, names) {
   const base = { type: 'java', framework: 'Java', name: 'App', setup: '', setupCheck: '', port: null, uncertain: false };
   if (names.has('pom.xml')) {
     const pom = readText(path.join(dir, 'pom.xml'));
-    const mvn = names.has('mvnw') ? './mvnw' : 'mvn';
+    const mvn = wrapper(names, 'mvnw', 'mvnw.cmd') || 'mvn';
     if (/spring-boot/.test(pom)) {
       return { ...base, framework: 'Spring Boot', name: 'Spring Boot', command: `${mvn} spring-boot:run`, port: 8080, reason: 'pom.xml uses Spring Boot' };
     }
@@ -469,14 +508,11 @@ function detectJava(dir, names) {
   }
   const files = ['build.gradle.kts', 'build.gradle', 'settings.gradle.kts', 'settings.gradle'].filter((f) => names.has(f));
   if (!files.length) return null;
-  const gradle = names.has('gradlew') ? './gradlew' : 'gradle';
+  const gradle = wrapper(names, 'gradlew', 'gradlew.bat') || 'gradle';
   const text = [...files.map((f) => path.join(dir, f)), path.join(dir, 'app', 'build.gradle.kts'), path.join(dir, 'app', 'build.gradle')]
     .map((f) => readText(f)).join('\n');
   if (/com\.android\.application/.test(text) || exists(dir, 'app', 'src', 'main', 'AndroidManifest.xml')) {
-    return {
-      ...base, type: 'android', framework: 'Android', name: 'Android Studio', command: 'open -a "Android Studio" .',
-      reason: 'Opens the project in Android Studio, where you press Run',
-    };
+    return { ...base, type: 'android', framework: 'Android', name: 'Android Studio', ...androidStudio() };
   }
   if (/org\.springframework\.boot/.test(text)) {
     return { ...base, framework: 'Spring Boot', name: 'Spring Boot', command: `${gradle} bootRun`, port: 8080, reason: 'The Gradle build uses Spring Boot' };
@@ -654,8 +690,10 @@ function detectProcfile(dir, names) {
   const web = lines.find((l) => l.name === 'web') || lines[0];
   if (!web) return null;
   const wantsPort = /\$\{?PORT\b/.test(web.command);
+  // cmd.exe would not expand $PORT, and expands %PORT% before `set` has run, so the number goes in as it is.
+  const command = wantsPort && onWindows() ? web.command.replace(/\$\{?PORT\}?/g, '5000') : web.command;
   return {
-    type: 'custom', framework: 'Procfile', name: 'Web', command: wantsPort ? `PORT=5000 ${web.command}` : web.command,
+    type: 'custom', framework: 'Procfile', name: 'Web', command: wantsPort ? platform.withSetting('PORT', 5000, command) : command,
     setup: '', setupCheck: '', port: wantsPort ? 5000 : null,
     reason: 'The Procfile says how the web part starts on a server', uncertain: true,
   };
@@ -717,24 +755,43 @@ function detectReadme(dir, names) {
 }
 
 // Scripts whose name says they start the project: start.sh, run.command, start-admin.command, dev_server.sh ...
-// ".command" files are the ones you can double-click in Finder.
+// ".command" files are the ones you can double-click in Finder. On Windows, start.bat, run.cmd and run.ps1 count too.
 const START_SCRIPT = /^(start|run|launch|dev|serve)([-_.][\w.-]*)?\.(sh|command)$/i;
+const START_SCRIPT_WINDOWS = /^(start|run|launch|dev|serve)([-_.][\w.-]*)?\.(sh|command|bat|cmd|ps1)$/i;
 const NOT_A_START = /test|build|deploy|install|setup|lint|migrat|clean|release|docker/i;
-const isStartScript = (name) => START_SCRIPT.test(name) && !NOT_A_START.test(name);
+const isStartScript = (name) => (onWindows() ? START_SCRIPT_WINDOWS : START_SCRIPT).test(name) && !NOT_A_START.test(name);
+const WINDOWS_SCRIPT = /\.(bat|cmd|ps1)$/i;
 
 function detectScript(dir, names) {
-  const plain = ['run.sh', 'start.sh', 'dev.sh', 'run.command', 'start.command'].find((s) => names.has(s));
-  const others = [...names].filter(isStartScript).sort();
+  const all = [...names].filter(isStartScript).sort();
+  let plain = ['run.sh', 'start.sh', 'dev.sh', 'run.command', 'start.command'].find((s) => names.has(s));
+  let others = all;
+  if (onWindows()) {
+    // On Windows a script written for Windows beats one that needs bash.
+    const windows = all.filter((n) => WINDOWS_SCRIPT.test(n));
+    others = [...windows, ...all.filter((n) => !WINDOWS_SCRIPT.test(n))];
+    const windowsPlain = ['run.bat', 'start.bat', 'dev.bat', 'run.cmd', 'start.cmd', 'run.ps1', 'start.ps1'].find((s) => names.has(s));
+    if (windowsPlain || windows.length) plain = windowsPlain;
+  }
   const script = plain || others[0];
   if (!script) return null;
-  // Run it with the shell its first line asks for: a zsh script can fail under bash.
-  const firstLine = readText(path.join(dir, script), 200).split('\n')[0];
-  const shell = /^#!.*\bzsh\b/.test(firstLine) ? 'zsh' : 'bash';
-  return {
-    type: 'script', framework: 'Shell script', name: 'App', command: `${shell} ${script}`,
+  const result = {
+    type: 'script', framework: 'Shell script', name: 'App', command: '',
     setup: '', setupCheck: '', port: null, reason: `Found ${script}`,
     uncertain: !plain && others.length > 1,
   };
+  if (/\.(bat|cmd)$/i.test(script)) return { ...result, framework: 'Batch file', command: `.\\${script}` };
+  if (/\.ps1$/i.test(script)) {
+    // Windows refuses to run script files by default; this lets this one file run, in this one window.
+    return { ...result, framework: 'PowerShell script', command: `powershell -NoProfile -ExecutionPolicy Bypass -File ${script}` };
+  }
+  // Run it with the shell its first line asks for: a zsh script can fail under bash.
+  const firstLine = readText(path.join(dir, script), 200).split('\n')[0];
+  const shell = /^#!.*\bzsh\b/.test(firstLine) ? 'zsh' : 'bash';
+  if (onWindows()) {
+    return { ...result, command: `${shell} ${script}`, uncertain: true, reason: `Found ${script}, which needs ${shell} (for example from Git Bash or WSL)` };
+  }
+  return { ...result, command: `${shell} ${script}` };
 }
 
 function detectDocker(dir, names) {
@@ -749,7 +806,7 @@ function detectDocker(dir, names) {
 function detectStatic(dir, names) {
   if (!names.has('index.html')) return null;
   return {
-    type: 'static', framework: 'Static site', name: 'Web server', command: 'python3 -m http.server 8000',
+    type: 'static', framework: 'Static site', name: 'Web server', command: `${platform.systemPython()} -m http.server 8000`,
     setup: '', setupCheck: '', port: 8000, reason: 'Serves index.html from this folder', uncertain: false,
   };
 }
@@ -808,15 +865,10 @@ function detectDir(dir, { allowStatic = false } = {}) {
 // (Claude Code writes it when it previews a project). That beats any guess from file names.
 const LAUNCH_FILE = path.join('.claude', 'launch.json');
 // Leftovers from one-off checks: they point into temporary folders that are gone by now.
-const TEMP_PATH = /(^|[=\s])(\/private)?\/tmp\/|\/var\/folders\/|\/scratchpad\//;
+const TEMP_PATH = /(^|[=\s])(\/private)?\/tmp\/|\/var\/folders\/|\/scratchpad\/|[\\/]AppData[\\/]Local[\\/]Temp[\\/]/i;
 const SIDE_CONFIG = /(^|[-_ .])(checks?|tests?|tmp|temp|verify|e2e|smoke|debug|docs?|storybook)($|[-_ .])/i;
 const ENV_ASSIGN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const MAX_LAUNCH_PARTS = 4;
-
-function shellQuote(token) {
-  if (/^[A-Za-z0-9_@%+=:,./-]+$/.test(token)) return token;
-  return `'${token.replace(/'/g, `'\\''`)}'`;
-}
 
 /** A command with its settings, numbers and local addresses taken out: what is left says which program it is. */
 function launchShape(command) {
@@ -855,7 +907,9 @@ function launchParts(dir) {
     }
 
     let command;
-    if (/^(\/bin\/|\/usr\/bin\/)?(sh|bash|zsh)$/.test(tokens[0]) && tokens[1] === '-c' && tokens.length === 3) {
+    const posixShell = /^(\/bin\/|\/usr\/bin\/)?(sh|bash|zsh)$/.test(tokens[0]) && tokens[1] === '-c';
+    const windowsShell = /^(.*[\\/])?cmd(\.exe)?$/i.test(tokens[0]) && /^\/c$/i.test(tokens[1] || '');
+    if ((posixShell || windowsShell) && tokens.length === 3) {
       command = tokens[2].trim(); // already a shell command line
     } else {
       // "/usr/bin/env NAME=value program ..." is written the shell's way: NAME=value program ...
@@ -864,7 +918,7 @@ function launchParts(dir) {
       while (tokens.length && ENV_ASSIGN.test(tokens[0])) {
         const token = tokens.shift();
         const at = token.indexOf('=');
-        settings.push(token.slice(0, at + 1) + shellQuote(token.slice(at + 1)));
+        settings.push([token.slice(0, at), token.slice(at + 1)]);
       }
       // "npm --prefix site run dev" is "npm run dev" inside site/.
       const prefixAt = tokens.indexOf('--prefix');
@@ -873,17 +927,18 @@ function launchParts(dir) {
         if (rel !== null && isDir(path.join(dir, rel))) { cwd = rel; tokens.splice(prefixAt, 2); }
       }
       if (!tokens.length) continue;
-      command = [...settings, ...tokens.map(shellQuote)].join(' ');
+      command = tokens.map((t) => shellQuote(t)).join(' ');
+      for (const [name, value] of settings.reverse()) command = platform.withSetting(name, value, command);
     }
     if (!command) continue;
-    if (outside) command = `cd ${shellQuote(outside)} && ${command}`;
+    if (outside) command = platform.inFolder(outside, command);
     // The same server saved again on another port or address is a variant, not another part.
     const shape = `${cwd}|${launchShape(command)}`;
     if (parts.some((p) => p.shape === shape)) continue;
 
     // What has to be installed first comes from the folder itself (package.json, requirements.txt).
     const usesNode = /(^|\s)(npm|pnpm|yarn|bun|npx)\s/.test(`${command} `);
-    const usesPython = /(^|[\s/])python[\d.]*\s/.test(`${command} `);
+    const usesPython = /(^|[\s/\\])python[\d.]*(\.exe)?\s/i.test(`${command} `);
     const folder = detectDir(path.join(dir, cwd));
     let setup = '';
     let setupCheck = '';
@@ -893,7 +948,9 @@ function launchParts(dir) {
     } else if (folder && folder.type === 'python' && usesPython) {
       framework = folder.framework;
       // Only when the command uses the virtual environment that this setup builds.
-      if (folder.setupCheck && command.includes(`${folder.setupCheck}/bin/`)) ({ setup, setupCheck } = folder);
+      const bin = platform.venvPythonParts()[0];
+      const usesVenv = [`${folder.setupCheck}/${bin}/`, `${folder.setupCheck}\\${bin}\\`].some((p) => command.includes(p));
+      if (folder.setupCheck && usesVenv) ({ setup, setupCheck } = folder);
     }
     if (!framework) framework = usesNode || /(^|\s)node\s/.test(command) ? 'Node.js' : usesPython ? 'Python' : 'Saved command';
 

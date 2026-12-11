@@ -1,11 +1,11 @@
 'use strict';
-// App lifecycle: the window, the menu bar icon, and the handlers the window calls.
+// App lifecycle: the window, the menu bar icon (the tray icon on Windows and Linux),
+// and the handlers the window calls.
 
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu, nativeTheme, nativeImage, clipboard, session } = require('electron');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
 const { fileURLToPath } = require('url');
 
 const { Store } = require('./store');
@@ -15,9 +15,15 @@ const { scanFolder } = require('./scan');
 const { resolveShellEnv, fallbackEnv } = require('./shellenv');
 const ai = require('./ai');
 const { createTray } = require('./tray');
+const terminal = require('./terminal');
+const platform = require('./platform');
 
 const ASSETS = path.join(__dirname, '..', '..', 'assets');
 const PAGE = path.join(__dirname, '..', 'renderer', 'index.html');
+const MAC = process.platform === 'darwin';
+const WORDS = platform.words();
+// Set by the build check in CI (scripts/smoke.mjs): start with an empty list, quit once the window is up.
+const SMOKE_TEST = process.env.RUN_MY_APPS_SMOKE_TEST === '1';
 
 let win = null;
 let tray = null;
@@ -26,6 +32,7 @@ let runner = null;
 let shellEnv = fallbackEnv();
 let quitting = false;
 let pushTimer = null;
+let toldAboutTray = false;
 // `assistantDirs`, `openInTerminal`, `clipboard` and `home` exist for the UI test, which swaps in stand-ins.
 const options = { confirmQuit: true, assistantDirs: null, openInTerminal: null, clipboard: null, home: null };
 
@@ -71,7 +78,8 @@ function sortedProjects() {
 
 function loginItem() {
   // Registering a login item only makes sense for the packaged app, not for `npm start`.
-  if (!app.isPackaged) return { supported: false, enabled: false };
+  // Electron can do it on macOS and Windows only.
+  if (!app.isPackaged || process.platform === 'linux') return { supported: false, enabled: false };
   return { supported: true, enabled: app.getLoginItemSettings().openAtLogin };
 }
 
@@ -90,6 +98,8 @@ function statePayload() {
     assistants: assistants().map((a) => ({ id: a.id, label: a.label })),
     documentsPath: app.getPath('documents'),
     documentsLabel: displayPath(app.getPath('documents')),
+    // The words for this computer: "Show in Finder" or "Show in File Explorer", "Terminal" or "a terminal window".
+    system: WORDS,
   };
 }
 
@@ -144,6 +154,10 @@ async function restartProject(id) {
 // ---------------------------------------------------------------- window
 
 function createWindow() {
+  // On a Mac the window's own top edge holds the traffic lights; elsewhere it keeps the usual title bar.
+  const frame = MAC
+    ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 18 } }
+    : { autoHideMenuBar: true, ...(process.platform === 'linux' ? { icon: path.join(ASSETS, 'icon.png') } : {}) };
   win = new BrowserWindow({
     width: 1180,
     height: 760,
@@ -151,8 +165,7 @@ function createWindow() {
     minHeight: 560,
     show: false,
     title: 'Run My Apps',
-    titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 18, y: 18 },
+    ...frame,
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#1C1F25' : '#FAFBFC',
     webPreferences: {
       preload: path.join(__dirname, '..', 'preload.js'),
@@ -172,6 +185,11 @@ function createWindow() {
     if (quitting) return;
     event.preventDefault();
     win.hide();
+    // On Windows people expect the close button to quit, so say once where the app went.
+    if (process.platform === 'win32' && tray && !toldAboutTray) {
+      toldAboutTray = true;
+      tray.notice('Run My Apps is still running', 'Your projects keep running. Find the app again by its icon near the clock, where you can also quit it.');
+    }
   });
 }
 
@@ -179,21 +197,23 @@ function refreshAppMenu() {
   const login = loginItem();
   const menuAction = (action) => () => { showWindow(); send('menu', action); };
   const anyBusy = runner ? runner.busyProjectIds().length > 0 : false;
+  const openAtLogin = login.supported ? [{
+    label: 'Open at Login', type: 'checkbox', checked: login.enabled,
+    click: (item) => setOpenAtLogin(item.checked),
+  }, { type: 'separator' }] : [];
   const template = [
-    {
+    // On a Mac the first menu is the app's own; elsewhere its items move to File and Help.
+    ...(MAC ? [{
       label: app.name,
       submenu: [
         { role: 'about' },
         { type: 'separator' },
-        ...(login.supported ? [{
-          label: 'Open at Login', type: 'checkbox', checked: login.enabled,
-          click: (item) => setOpenAtLogin(item.checked),
-        }, { type: 'separator' }] : []),
+        ...openAtLogin,
         { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
         { type: 'separator' },
         { role: 'quit' },
       ],
-    },
+    }] : []),
     {
       label: 'File',
       submenu: [
@@ -202,7 +222,9 @@ function refreshAppMenu() {
         { type: 'separator' },
         { label: 'Find a Project', accelerator: 'CmdOrCtrl+F', click: menuAction('find') },
         { type: 'separator' },
+        ...(MAC ? [] : openAtLogin),
         { role: 'close' },
+        ...(MAC ? [] : [{ role: 'quit' }]),
       ],
     },
     { role: 'editMenu' },
@@ -214,7 +236,7 @@ function refreshAppMenu() {
         { label: 'Restart', accelerator: 'CmdOrCtrl+Shift+R', click: menuAction('restart') },
         { type: 'separator' },
         { label: 'Open in Browser', accelerator: 'CmdOrCtrl+O', click: menuAction('open') },
-        { label: 'Show in Finder', click: menuAction('finder') },
+        { label: WORDS.showFolder, click: menuAction('finder') },
         { type: 'separator' },
         { label: 'Edit How It Runs…', accelerator: 'CmdOrCtrl+E', click: menuAction('edit') },
         { label: 'Pin to Top or Unpin', accelerator: 'CmdOrCtrl+Shift+P', click: menuAction('pin') },
@@ -229,7 +251,7 @@ function refreshAppMenu() {
         ...(app.isPackaged ? [] : [{ type: 'separator' }, { role: 'reload' }, { role: 'toggleDevTools' }]),
       ],
     },
-    { role: 'windowMenu' },
+    MAC ? { role: 'windowMenu' } : { role: 'help', submenu: [{ role: 'about' }] },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
@@ -364,11 +386,11 @@ function registerHandlers() {
   handle('help:terminal', (id, serviceId, assistantId) => {
     const project = projectOf(id);
     const assistant = assistants().find((a) => a.id === assistantId);
-    if (!project || !assistant) throw new Error('That assistant is not installed on this Mac');
+    if (!project || !assistant) throw new Error(`That assistant is not installed on this ${WORDS.computer}`);
     if (!isDir(project.path)) throw new Error(`Folder not found: ${project.path}`);
     const script = ai.writeHandoff(path.join(app.getPath('userData'), 'help'), assistant, project.path, problemOf(project, serviceId, false));
     if (options.openInTerminal) options.openInTerminal(script);
-    else spawn('/usr/bin/open', ['-a', 'Terminal', script], { stdio: 'ignore' });
+    else terminal.openHandoff(script, shellEnv);
     return true;
   });
 
@@ -419,7 +441,7 @@ function registerHandlers() {
   });
   handle('open:terminal', (id) => {
     const project = projectOf(id);
-    if (project && isDir(project.path)) spawn('/usr/bin/open', ['-a', 'Terminal', project.path], { stdio: 'ignore' });
+    if (project && isDir(project.path)) terminal.openFolder(project.path, shellEnv);
   });
   handle('copy:text', async (text) => { await board().writeText(String(text || '').slice(0, 2000000)); });
 }
@@ -448,7 +470,8 @@ async function boot() {
   const dockIcon = path.join(ASSETS, 'icon.png');
   if (!app.isPackaged && app.dock && fs.existsSync(dockIcon)) app.dock.setIcon(nativeImage.createFromPath(dockIcon));
 
-  const trayIcon = path.join(ASSETS, 'trayTemplate.png');
+  // macOS tints a black "template" image for light and dark menu bars; Windows wants an .ico.
+  const trayIcon = path.join(ASSETS, { darwin: 'trayTemplate.png', win32: 'icon.ico' }[process.platform] || 'tray.png');
   if (fs.existsSync(trayIcon)) {
     tray = createTray({
       iconPath: trayIcon,
@@ -466,11 +489,29 @@ async function boot() {
       },
     });
   }
+  if (SMOKE_TEST) smokeCheck();
+}
+
+/** For the build check only: the window has drawn the app's page and the icon is in place. */
+function smokeCheck() {
+  const done = (code) => setTimeout(() => app.exit(code), 500);
+  const giveUp = setTimeout(() => app.exit(3), 60000);
+  const loaded = () => {
+    clearTimeout(giveUp);
+    // A Linux desktop without a tray area (as on the build machine) still shows the window.
+    const trayOk = process.platform === 'linux' || (tray && !tray.isEmpty());
+    done(trayOk ? 0 : 2);
+  };
+  if (!win.webContents.isLoading() && win.webContents.getURL()) loaded();
+  else win.webContents.once('did-finish-load', loaded);
 }
 
 // The finished app is not something other programs get to drive from outside.
 const driven = ['remote-debugging-port', 'remote-debugging-pipe', 'inspect', 'inspect-brk']
   .some((name) => app.commandLine.hasSwitch(name));
+
+if (SMOKE_TEST) app.setPath('userData', fs.mkdtempSync(path.join(os.tmpdir(), 'run-my-apps-check-')));
+if (process.platform === 'win32') app.setAppUserModelId('local.run-my-apps');
 
 if ((app.isPackaged && driven) || !app.requestSingleInstanceLock()) {
   app.quit();

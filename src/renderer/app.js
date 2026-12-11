@@ -86,8 +86,13 @@
 
   // ---------------------------------------------------------------- state
 
-  // `assistants` are the AI tools found on this Mac that the app can ask by itself: [{ id, label }].
-  const state = { projects: [], assistants: [], documentsPath: '', documentsLabel: '~/Documents', loaded: false };
+  // `assistants` are the AI tools found on this computer that the app can ask by itself: [{ id, label }].
+  // `system` holds the words for this computer, such as "Mac" and "Show in Finder" (see platform.js).
+  const state = {
+    projects: [], assistants: [], documentsPath: '', documentsLabel: '~/Documents', loaded: false,
+    system: { id: '', computer: 'computer', terminal: 'a terminal window', showFolder: 'Show in Folder', openTerminal: 'Open a Terminal Window Here' },
+  };
+  const words = () => state.system;
   let selectedId = localStorage.getItem('selected');
   let filter = '';
   const activePart = new Map(); // project id -> id of the part whose output is on screen
@@ -111,7 +116,7 @@
 
   /** "~/Documents" -> "Documents": the short name people use for a folder. */
   function folderName(label) {
-    return String(label).split('/').filter(Boolean).pop() || label;
+    return String(label).split(/[\\/]/).filter(Boolean).pop() || label;
   }
 
   function kindOf(project) {
@@ -146,11 +151,11 @@
   function helpItems(project) {
     const part = activeService(project);
     const items = state.assistants.map((assistant) => ({
-      label: `Ask ${assistant.label} for help in Terminal`,
+      label: `Ask ${assistant.label} for help in ${words().terminal}`,
       action: async () => {
         localStorage.setItem('assistant', assistant.id);
         const opened = await attempt(api.helpInTerminal(project.id, part.id, assistant.id));
-        if (opened) toast(`${assistant.label} is opening in Terminal, in this project, with the problem written out`);
+        if (opened) toast(`${assistant.label} is opening in ${words().terminal}, in this project, with the problem written out`);
       },
     }));
     items.push({
@@ -540,7 +545,7 @@
         h('div', { class: 'head-main' },
           h('div', { class: 'title-row' }, refs.lamp, h('h1', { class: 'title' }, project.name)),
           h('div', { class: 'meta-row' },
-            h('button', { class: 'path-button', type: 'button', title: 'Show in Finder', onclick: () => api.openFolder(project.id) }, project.displayPath),
+            h('button', { class: 'path-button', type: 'button', title: words().showFolder, onclick: () => api.openFolder(project.id) }, project.displayPath),
             refs.kind)),
         refs.actions),
       refs.parts,
@@ -641,8 +646,8 @@
     if (!project.missing && project.services.some((s) => s.command)) items.push('separator', ...helpItems(project));
     items.push(
       'separator',
-      { label: 'Show in Finder', action: () => api.openFolder(project.id) },
-      { label: 'Open in Terminal', action: () => api.openTerminal(project.id) },
+      { label: words().showFolder, action: () => api.openFolder(project.id) },
+      { label: words().openTerminal, action: () => attempt(api.openTerminal(project.id)) },
       'separator',
       { label: 'Remove from list…', danger: true, action: () => attempt(api.removeProject(project.id)) },
     );
@@ -862,7 +867,7 @@
         many ? field('Name', h('input', { type: 'text', value: part.name, oninput: bind(part, 'name') })) : null,
         field('Run command',
           h('input', { type: 'text', class: 'mono', value: part.command, placeholder: 'npm run dev', spellcheck: false, oninput: bind(part, 'command') }),
-          'Exactly what you would type in Terminal to start it.'),
+          `Exactly what you would type in ${words().terminal} to start it.`),
         h('div', { class: 'field-row' },
           field('Setup command',
             h('input', { type: 'text', class: 'mono', value: part.setup, placeholder: 'npm install', spellcheck: false, oninput: bind(part, 'setup') }),
@@ -894,7 +899,7 @@
           problem ? h('div', { class: 'callout is-error' }, h('span', { class: 'callout-text' }, problem)) : null,
           aiWho ? h('div', { class: 'callout is-plain', id: 'ai-result' },
             h('span', { class: 'callout-text' },
-              `${aiWho} filled this in. Read the commands before you save: Run carries them out on this Mac.${aiNote ? ` ${aiWho} adds: ${aiNote}` : ''}`),
+              `${aiWho} filled this in. Read the commands before you save: Run carries them out on this ${words().computer}.${aiNote ? ` ${aiWho} adds: ${aiNote}` : ''}`),
             aiNote ? h('label', {}, h('input', { type: 'checkbox', checked: keepNote, onchange: (e) => { keepNote = e.target.checked; } }), ' Keep that remark in the notes') : null) : null,
           notice ? h('div', { class: 'callout is-plain', id: 'ai-notice' }, h('span', { class: 'callout-text' }, notice)) : null,
           h('div', { class: 'field-row' },
@@ -951,7 +956,7 @@
       paint();
     }
 
-    /** Everything under the Ask AI button: the assistants on this Mac, then copy and paste for any other AI. */
+    /** Everything under the Ask AI button: the assistants on this computer, then copy and paste for any other AI. */
     function askItems() {
       const items = state.assistants.map((assistant) => ({
         label: `Ask ${assistant.label} to read the project`,
@@ -1173,6 +1178,8 @@
 
   function applyState(next) {
     Object.assign(state, next, { loaded: true });
+    // The stylesheet leaves room for the Mac's window buttons only on a Mac.
+    if (state.system.id) document.body.dataset.platform = state.system.id;
     render();
   }
 
