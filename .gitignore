@@ -1,0 +1,18 @@
+# Installed packages and build output
+node_modules/
+dist/
+
+# Local settings and anything that could hold secrets
+.env
+.env.*
+.claude/
+*.pem
+*.key
+
+# macOS and editors
+.DS_Store
+.vscode/
+.idea/
+
+# Logs
+*.log

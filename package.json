@@ -1,0 +1,33 @@
+{
+  "name": "run-my-apps",
+  "productName": "Run My Apps",
+  "version": "1.0.0",
+  "description": "One window and a menu bar icon that start any of your local projects with one click",
+  "license": "MIT",
+  "author": "Ali Ourrami",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aliourrami/run-my-apps.git"
+  },
+  "homepage": "https://github.com/Aliourrami/run-my-apps#readme",
+  "bugs": {
+    "url": "https://github.com/Aliourrami/run-my-apps/issues"
+  },
+  "main": "src/main/main.js",
+  "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/",
+    "icons": "electron scripts/make-icons.js",
+    "package": "node scripts/package.mjs",
+    "uitest": "electron scripts/uitest.js"
+  },
+  "devDependencies": {
+    "@electron/fuses": "^2.1.3",
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.6.1"
+  }
+}

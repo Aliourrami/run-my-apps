@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:">
+  <title>Run My Apps</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <div class="sidebar-drag"></div>
+      <div class="sidebar-tools">
+        <input id="search" type="search" placeholder="Find a project" aria-label="Find a project" autocomplete="off">
+        <button id="add-button" class="tool-button" type="button" aria-haspopup="menu" aria-label="Add projects" title="Add projects"></button>
+      </div>
+      <nav id="project-list" class="project-list" aria-label="Projects"></nav>
+      <div id="sidebar-foot" class="sidebar-foot" hidden>
+        <span id="running-count"></span>
+        <button id="stop-all" type="button" class="link-button">Stop all</button>
+      </div>
+    </aside>
+    <main id="detail" class="detail"></main>
+  </div>
+
+  <div id="menu" class="menu" role="menu" hidden></div>
+  <dialog id="editor" class="sheet" aria-label="Edit project"></dialog>
+  <dialog id="scanner" class="sheet" aria-label="Scan a folder"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="ansi.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
