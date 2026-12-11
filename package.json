@@ -20,7 +20,7 @@
   },
   "scripts": {
     "start": "electron .",
-    "test": "node --test test/",
+    "test": "node --test test/*.test.js",
     "icons": "electron scripts/make-icons.js",
     "package": "node scripts/package.mjs",
     "uitest": "electron scripts/uitest.js"
