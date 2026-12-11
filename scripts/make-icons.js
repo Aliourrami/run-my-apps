@@ -1,6 +1,6 @@
 'use strict';
-// Draws the app icon and the menu bar icon from SVG and writes the PNG/ICNS
-// files into assets/. Run with: npm run icons
+// Draws the app icon and the menu bar icon from SVG and writes the PNG, ICO and
+// ICNS files into assets/. Run with: npm run icons (the ICNS file needs a Mac).
 
 const { app, BrowserWindow } = require('electron');
 const { execFileSync } = require('child_process');
@@ -45,6 +45,31 @@ const TRAY_ICON = `
   <rect x="3.5" y="3.5" width="25" height="25" rx="7" fill="none" stroke="#000" stroke-width="2.6"/>
   <path d="M13 10.6 L13 21.4 Q13 22.8 14.2 22.1 L22.6 17 Q23.7 16 22.6 15 L14.2 9.9 Q13 9.2 13 10.6 Z" fill="#000"/>
 </svg>`;
+
+/**
+ * An .ico file (Windows) holding the given PNG images. Since Windows Vista an icon
+ * entry may simply be a PNG, so no other format is needed.
+ */
+function ico(images) {
+  const header = Buffer.alloc(6 + images.length * 16);
+  header.writeUInt16LE(0, 0); // reserved
+  header.writeUInt16LE(1, 2); // 1 = icon
+  header.writeUInt16LE(images.length, 4);
+  let offset = header.length;
+  images.forEach(({ size, png }, i) => {
+    const at = 6 + i * 16;
+    header.writeUInt8(size >= 256 ? 0 : size, at); // 0 stands for 256
+    header.writeUInt8(size >= 256 ? 0 : size, at + 1);
+    header.writeUInt8(0, at + 2); // no palette
+    header.writeUInt8(0, at + 3);
+    header.writeUInt16LE(1, at + 4); // colour planes
+    header.writeUInt16LE(32, at + 6); // bits per pixel
+    header.writeUInt32LE(png.length, at + 8);
+    header.writeUInt32LE(offset, at + 12);
+    offset += png.length;
+  });
+  return Buffer.concat([header, ...images.map((i) => i.png)]);
+}
 
 // Renders the SVG in an off-screen window and resolves with PNG bytes of exactly size x size.
 function render(svg, size) {
@@ -93,6 +118,16 @@ app.whenReady().then(async () => {
   fs.writeFileSync(path.join(ASSETS, 'trayTemplate@2x.png'), await render(TRAY_ICON, 32));
   fs.writeFileSync(path.join(ASSETS, 'icon.png'), await render(APP_ICON, 1024));
 
+  // Windows and Linux show the app icon itself in the tray: their trays are not tinted like the macOS menu bar.
+  fs.writeFileSync(path.join(ASSETS, 'tray.png'), await render(APP_ICON, 32));
+  const icoImages = [];
+  for (const size of [16, 24, 32, 48, 64, 128, 256]) icoImages.push({ size, png: await render(APP_ICON, size) });
+  fs.writeFileSync(path.join(ASSETS, 'icon.ico'), ico(icoImages));
+
+  if (process.platform !== 'darwin') {
+    console.log('Icons written to', ASSETS, '(icon.icns can only be made on a Mac and was left as it is)');
+    return app.quit();
+  }
   const iconset = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rma-icon-')), 'icon.iconset');
   fs.mkdirSync(iconset);
   for (const size of [16, 32, 128, 256, 512]) {

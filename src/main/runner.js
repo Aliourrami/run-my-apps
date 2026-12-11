@@ -1,9 +1,10 @@
 'use strict';
 // Starts and stops the parts of a project, keeps their output, and reports
-// state changes. Each command runs in its own process group so that Stop
-// takes down the whole tree (npm -> node -> child servers), not just the shell.
+// state changes. Stop takes down the whole tree (npm -> node -> child servers),
+// not just the shell: on macOS and Linux each command runs in its own process
+// group, and on Windows the tree is ended with taskkill.
 
-const { spawn, execFile } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 const { EventEmitter } = require('events');
 const { StringDecoder } = require('string_decoder');
 const fs = require('fs');
@@ -19,6 +20,59 @@ const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@
 const LOCAL_URL = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\])(?::\d{2,5})?(?:\/[^\s"'<>)\]]*)?/i;
 
 const NOTE_COLORS = { info: '36', ok: '32', warn: '33', error: '31' };
+
+const WINDOWS = process.platform === 'win32';
+
+/** A program that ships with Windows, by its full path so that nothing on PATH can stand in for it. */
+function windowsTool(name) {
+  return path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', name);
+}
+
+/** The first of `paths` that exists. */
+function firstExisting(paths) {
+  return paths.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }) || null;
+}
+
+/**
+ * How one command line is started. macOS and Linux use the login shell from the
+ * environment (zsh, bash...). Windows uses cmd.exe, which understands `&&` and the
+ * commands that READMEs and recipes give for Windows.
+ */
+function shellCommand(command, env) {
+  if (WINDOWS) {
+    // The same form Node uses for `shell: true`: /s strips the outer quotes and keeps the rest as typed.
+    return {
+      file: windowsTool('cmd.exe'),
+      args: ['/d', '/s', '/c', `"${command}"`],
+      options: { windowsVerbatimArguments: true, windowsHide: true },
+    };
+  }
+  const fallback = process.platform === 'darwin' ? '/bin/zsh' : (firstExisting(['/bin/bash', '/usr/bin/bash']) || '/bin/sh');
+  // detached: the command gets a process group of its own, so Stop can end every process in it.
+  return { file: env.SHELL || fallback, args: ['-c', command], options: { detached: true } };
+}
+
+/** Runs a small system tool and resolves with what it printed, or '' when it fails. */
+function output(file, args) {
+  return new Promise((resolve) => {
+    execFile(file, args, { timeout: 3000, windowsHide: true }, (err, stdout) => resolve(err ? '' : String(stdout || '')));
+  });
+}
+
+/**
+ * Ends a process and everything it started. Resolves with false when a gentle
+ * stop was refused (Windows console programs can only be ended forcefully).
+ */
+function endTree(pid, force) {
+  if (WINDOWS) {
+    return new Promise((resolve) => {
+      execFile(windowsTool('taskkill.exe'), ['/PID', String(pid), '/T', ...(force ? ['/F'] : [])],
+        { timeout: 5000, windowsHide: true }, (err) => resolve(!err));
+    });
+  }
+  try { process.kill(-pid, force ? 'SIGKILL' : 'SIGTERM'); } catch { /* already gone */ }
+  return Promise.resolve(true);
+}
 
 function isDir(p) {
   try { return fs.statSync(p).isDirectory(); } catch { return false; }
@@ -41,15 +95,33 @@ async function portInUse(port) {
 }
 
 /** Best effort: "node (PID 123)" for whoever listens on the port, or ''. */
-function portOwner(port) {
-  return new Promise((resolve) => {
-    execFile('/usr/sbin/lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fpc'], { timeout: 3000 }, (err, stdout) => {
-      if (err || !stdout) return resolve('');
-      const pid = (stdout.match(/^p(\d+)$/m) || [])[1];
-      const name = (stdout.match(/^c(.+)$/m) || [])[1];
-      resolve(pid ? `${name || 'another process'} (PID ${pid})` : '');
-    });
-  });
+async function portOwner(port) {
+  const describe = (name, pid) => (pid ? `${name || 'another process'} (PID ${pid})` : '');
+  if (WINDOWS) {
+    // "  TCP    127.0.0.1:3000    0.0.0.0:0    LISTENING    1234"
+    const line = (await output(windowsTool('netstat.exe'), ['-ano'])).split(/\r?\n/)
+      .map((l) => l.trim().split(/\s+/))
+      .find((cols) => cols[0] === 'TCP' && cols[3] === 'LISTENING' && cols[1].endsWith(`:${port}`));
+    if (!line) return '';
+    const pid = line[4];
+    // "node.exe","1234","Console","1","45,000 K"
+    const task = await output(windowsTool('tasklist.exe'), ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH']);
+    return describe((task.match(/^"([^"]+)"/m) || [])[1], pid);
+  }
+  const lsof = firstExisting(['/usr/sbin/lsof', '/usr/bin/lsof']);
+  if (lsof) {
+    const out = await output(lsof, ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-Fpc']);
+    const pid = (out.match(/^p(\d+)$/m) || [])[1];
+    if (pid) return describe((out.match(/^c(.+)$/m) || [])[1], pid);
+  }
+  // Many Linux systems have no lsof, but all have ss: users:(("node",pid=1234,fd=21))
+  const ss = firstExisting(['/usr/bin/ss', '/usr/sbin/ss', '/bin/ss', '/sbin/ss']);
+  if (ss) {
+    const out = await output(ss, ['-H', '-ltnp', `sport = :${port}`]);
+    const m = out.match(/\("([^"]+)",pid=(\d+)/);
+    if (m) return describe(m[1], m[2]);
+  }
+  return '';
 }
 
 function normalizeUrl(raw) {
@@ -137,9 +209,8 @@ class Runner extends EventEmitter {
       };
       let child;
       try {
-        child = spawn(env.SHELL || '/bin/zsh', ['-c', command], {
-          cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-        });
+        const shell = shellCommand(command, env);
+        child = spawn(shell.file, shell.args, { ...shell.options, cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (err) {
         this._note(projectId, serviceId, st, `Could not start: ${err.message}`, 'error');
         return resolve({ code: 127, signal: null });
@@ -304,14 +375,17 @@ class Runner extends EventEmitter {
     }
     const child = st.child;
     let timer = null;
+    let exited = false;
     if (child && child.pid) {
-      try { process.kill(-child.pid, 'SIGTERM'); } catch { /* already gone */ }
       const grace = /\bdocker\b/.test(command) ? DOCKER_GRACE_MS : STOP_GRACE_MS;
-      timer = setTimeout(() => {
-        try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
-      }, grace);
+      timer = setTimeout(() => endTree(child.pid, true), grace);
+      endTree(child.pid, false).then((gentle) => {
+        // Refused: there is no point waiting out the grace period.
+        if (!gentle && !exited) { clearTimeout(timer); endTree(child.pid, true); }
+      });
     }
     await st.exited;
+    exited = true;
     clearTimeout(timer);
   }
 
@@ -327,11 +401,16 @@ class Runner extends EventEmitter {
     await Promise.all([...this.projects.keys()].map((id) => this.stop(id)));
   }
 
-  /** Last resort on quit: no waiting, just signal every process group. */
+  /** Last resort on quit: no waiting, just end every process tree that is left. */
   killAllNow() {
     for (const services of this.projects.values()) {
       for (const st of services.values()) {
-        if (st.child && st.child.pid) {
+        if (!st.child || !st.child.pid) continue;
+        if (WINDOWS) {
+          try {
+            execFileSync(windowsTool('taskkill.exe'), ['/PID', String(st.child.pid), '/T', '/F'], { timeout: 3000, windowsHide: true, stdio: 'ignore' });
+          } catch { /* already gone */ }
+        } else {
           try { process.kill(-st.child.pid, 'SIGTERM'); } catch { /* already gone */ }
         }
       }

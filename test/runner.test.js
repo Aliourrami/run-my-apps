@@ -5,10 +5,12 @@ const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
 const { Runner } = require('../src/main/runner');
 
-const NODE = JSON.stringify(process.execPath);
+// The commands below are written so that the shell of every system reads them the same way:
+// zsh or bash on macOS and Linux, cmd.exe on Windows. Anything more is done in small Node scripts.
+const NODE = `"${process.execPath}"`;
+const IDLE = `${NODE} -e "setInterval(() => {}, 1000)"`;
 
 function tmpProject(services) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rma-run-'));
@@ -22,7 +24,18 @@ function tmpProject(services) {
 }
 
 function newRunner() {
-  return new Runner({ getEnv: () => ({ ...process.env, SHELL: '/bin/zsh' }) });
+  return new Runner({ getEnv: () => ({ ...process.env }) });
+}
+
+/** Writes a Node script into the project and returns the command that runs it. */
+function script(project, name, code) {
+  const file = path.join(project.path, name);
+  fs.writeFileSync(file, code);
+  return `${NODE} "${file}"`;
+}
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch { return false; }
 }
 
 /** Waits until `check()` is truthy, re-testing on every runner event. */
@@ -47,14 +60,6 @@ function until(runner, check, label, ms = 10000) {
   });
 }
 
-function groupAlive(pgid) {
-  try {
-    return execFileSync('/usr/bin/pgrep', ['-g', String(pgid)], { encoding: 'utf8' }).trim().length > 0;
-  } catch {
-    return false; // pgrep exits 1 when nothing matches
-  }
-}
-
 function freePort() {
   return new Promise((resolve) => {
     const server = net.createServer();
@@ -74,13 +79,14 @@ test('a command that finishes ends as stopped with its output kept', async () =>
   assert.equal(snap.status, 'stopped');
   const log = runner.getLog(project.id, 's0');
   assert.match(log, /Running: echo hello-from-project/);
-  assert.match(log, /hello-from-project\n/);
+  assert.match(log, /hello-from-project\r?\n/);
   assert.match(log, /Finished/);
 });
 
 test('a failing command is reported as crashed with its exit code', async () => {
   const runner = newRunner();
-  const project = tmpProject([{ command: 'echo boom >&2; exit 3' }]);
+  const project = tmpProject([{ command: '' }]);
+  project.services[0].command = script(project, 'fail.js', 'console.error("boom"); process.exit(3);');
   runner.start(project);
   await until(runner, () => runner.snapshot(project).status === 'crashed', 'crashed');
   assert.equal(runner.snapshot(project).services.s0.exitCode, 3);
@@ -90,22 +96,31 @@ test('a failing command is reported as crashed with its exit code', async () => 
 
 test('the local address is picked up from the output, and Stop ends the whole process tree', async () => {
   const runner = newRunner();
-  const script = `console.log("  Local:   \\x1b[36mhttp://127.0.0.1:4567/\\x1b[0m"); setInterval(() => {}, 1000)`;
-  // The extra "sleep" children stand in for the helpers a dev server spawns.
-  const project = tmpProject([{ command: `sleep 300 & sleep 300 & ${NODE} -e '${script}'` }]);
+  const project = tmpProject([{ command: '' }]);
+  // The two children stand in for the helpers a dev server starts; their process ids are written down.
+  project.services[0].command = script(project, 'server.js', `
+    const { spawn } = require('child_process');
+    const helpers = [1, 2].map(() => spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }));
+    require('fs').writeFileSync(${JSON.stringify(path.join(project.path, 'pids.json'))}, JSON.stringify(helpers.map((h) => h.pid)));
+    console.log("  Local:   \x1b[36mhttp://127.0.0.1:4567/\x1b[0m");
+    setInterval(() => {}, 1000);
+  `);
   runner.start(project);
-  await until(runner, () => runner.snapshot(project).url, 'url');
+  await until(runner, () => runner.snapshot(project).url && fs.existsSync(path.join(project.path, 'pids.json')), 'url');
   const snap = runner.snapshot(project);
   assert.equal(snap.status, 'running');
   assert.equal(snap.url, 'http://localhost:4567/');
 
-  const pgid = runner.projects.get(project.id).get('s0').child.pid;
-  assert.equal(groupAlive(pgid), true);
+  const pids = [runner.projects.get(project.id).get('s0').child.pid, ...JSON.parse(fs.readFileSync(path.join(project.path, 'pids.json'), 'utf8'))];
+  assert.ok(pids.every(alive));
   await runner.stop(project.id, project);
   const after = runner.snapshot(project);
   assert.equal(after.status, 'stopped');
   assert.equal(after.url, '');
-  assert.equal(groupAlive(pgid), false, 'every process in the group should be gone');
+  // Windows may take a moment to clear a process away after it was ended.
+  const deadline = Date.now() + 5000;
+  while (pids.some(alive) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(pids.filter(alive), [], 'every process in the tree should be gone');
   assert.match(runner.getLog(project.id, 's0'), /▸ Stopped/);
 });
 
@@ -125,7 +140,7 @@ test('setup runs only when its marker is missing, then the run command starts', 
 
 test('a failed setup stops there and never runs the command', async () => {
   const runner = newRunner();
-  const project = tmpProject([{ command: 'echo should-not-run', setup: 'echo installing; exit 2', setupCheck: 'deps' }]);
+  const project = tmpProject([{ command: 'echo should-not-run', setup: 'echo installing && exit 2', setupCheck: 'deps' }]);
   runner.start(project);
   await until(runner, () => runner.snapshot(project).status === 'crashed', 'crashed');
   const log = runner.getLog(project.id, 's0');
@@ -135,7 +150,7 @@ test('a failed setup stops there and never runs the command', async () => {
 
 test('Stop during setup cancels it', async () => {
   const runner = newRunner();
-  const project = tmpProject([{ command: 'echo should-not-run', setup: 'sleep 300', setupCheck: 'deps' }]);
+  const project = tmpProject([{ command: 'echo should-not-run', setup: IDLE, setupCheck: 'deps' }]);
   runner.start(project);
   await until(runner, () => runner.snapshot(project).status === 'setup', 'setup');
   await runner.stop(project.id, project);
@@ -146,8 +161,8 @@ test('Stop during setup cancels it', async () => {
 test('a configured port gives an address even when the project prints none', async () => {
   const runner = newRunner();
   const port = await freePort();
-  const script = `require("http").createServer((q, s) => s.end("ok")).listen(${port}, "127.0.0.1")`;
-  const project = tmpProject([{ command: `${NODE} -e '${script}'`, port }]);
+  const project = tmpProject([{ command: '', port }]);
+  project.services[0].command = script(project, 'serve.js', `require("http").createServer((q, s) => s.end("ok")).listen(${port}, "127.0.0.1")`);
   runner.start(project);
   await until(runner, () => runner.snapshot(project).url, 'url from port');
   assert.equal(runner.snapshot(project).url, `http://localhost:${port}`);
@@ -168,11 +183,9 @@ test('a busy port is called out before starting', async () => {
 
 test('parts of a multi-part project run side by side and report separately', async () => {
   const runner = newRunner();
-  const project = tmpProject([
-    { name: 'Frontend', command: `echo "ready on http://localhost:5199"; sleep 300` },
-    { name: 'Backend', command: `echo "api on http://localhost:8199"; sleep 300` },
-    { name: 'Worker', command: 'exit 9' },
-  ]);
+  const project = tmpProject([{ name: 'Frontend' }, { name: 'Backend' }, { name: 'Worker', command: 'exit 9' }]);
+  project.services[0].command = script(project, 'front.js', 'console.log("ready on http://localhost:5199"); setInterval(() => {}, 1000);');
+  project.services[1].command = script(project, 'back.js', 'console.log("api on http://localhost:8199"); setInterval(() => {}, 1000);');
   runner.start(project);
   await until(runner, () => {
     const s = runner.snapshot(project).services;
@@ -189,8 +202,9 @@ test('parts of a multi-part project run side by side and report separately', asy
 
 test('extra environment variables and the part folder are applied', async () => {
   const runner = newRunner();
-  const project = tmpProject([{ command: 'echo "$GREETING from $(basename "$PWD")"', cwd: 'sub', env: { GREETING: 'hi' } }]);
+  const project = tmpProject([{ cwd: 'sub', env: { GREETING: 'hi' } }]);
   fs.mkdirSync(path.join(project.path, 'sub'));
+  project.services[0].command = script(project, 'greet.js', 'console.log(`${process.env.GREETING} from ${require("path").basename(process.cwd())}`);');
   runner.start(project);
   await until(runner, () => runner.snapshot(project).services.s0.exitCode === 0, 'exit');
   assert.match(runner.getLog(project.id, 's0'), /hi from sub/);
@@ -207,7 +221,8 @@ test('a missing folder is an error, not a silent failure', async () => {
 test('Stop pressed right after Run cancels the start', async () => {
   const runner = newRunner();
   const port = await freePort();
-  const project = tmpProject([{ command: 'touch started.txt; sleep 300', port }]);
+  const project = tmpProject([{ port }]);
+  project.services[0].command = script(project, 'touch.js', 'require("fs").writeFileSync("started.txt", ""); setInterval(() => {}, 1000);');
   runner.start(project);
   assert.equal(runner.isBusy(project.id), true, 'busy from the moment Run is pressed');
   assert.equal(runner.snapshot(project).status, 'running');
@@ -221,7 +236,8 @@ test('Stop pressed right after Run cancels the start', async () => {
 test('pressing Run twice starts the command once', async () => {
   const runner = newRunner();
   const port = await freePort();
-  const project = tmpProject([{ command: 'echo started >> runs.txt; sleep 300', port }]);
+  const project = tmpProject([{ port }]);
+  project.services[0].command = script(project, 'count.js', 'require("fs").appendFileSync("runs.txt", "started\\n"); setInterval(() => {}, 1000);');
   runner.start(project);
   runner.start(project);
   await until(runner, () => fs.existsSync(path.join(project.path, 'runs.txt')), 'command started');
@@ -233,10 +249,20 @@ test('pressing Run twice starts the command once', async () => {
 
 test('a part whose folder is outside the project is refused, and nothing is started', async () => {
   const marker = path.join(os.tmpdir(), `rma-escape-${Date.now()}`);
-  const project = tmpProject([{ command: `touch ${JSON.stringify(marker)}`, cwd: '../..' }]);
+  const project = tmpProject([{ command: `echo x > "${marker}"`, cwd: '../..' }]);
   const runner = newRunner();
   runner.start(project);
   await until(runner, () => runner.snapshot(project).services.s0.status === 'crashed', 'refused');
   assert.match(runner.getLog(project.id, 's0'), /is outside the project, so it was not started/);
   assert.equal(fs.existsSync(marker), false);
+});
+
+test('Windows: a command line is read by cmd.exe, so && and %NAME% work as they do in a Command Prompt', { skip: process.platform !== 'win32' }, async () => {
+  const runner = newRunner();
+  const project = tmpProject([{ command: 'echo first && echo %GREETING%', env: { GREETING: 'from-cmd' } }]);
+  runner.start(project);
+  await until(runner, () => runner.snapshot(project).services.s0.exitCode === 0, 'exit 0');
+  const log = runner.getLog(project.id, 's0');
+  assert.match(log, /first/);
+  assert.match(log, /from-cmd/);
 });

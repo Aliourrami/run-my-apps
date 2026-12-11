@@ -5,12 +5,16 @@
 //   npx electron scripts/uitest.js [folder-for-screenshots]
 
 const { app, clipboard, nativeTheme, screen } = require('electron');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
 const net = require('net');
 const os = require('os');
 const path = require('path');
+const platform = require('../src/main/platform');
+const terminal = require('../src/main/terminal');
 
+const WINDOWS = process.platform === 'win32';
+const WORDS = platform.words();
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rma-ui-'));
 const projectsDir = path.join(tmp, 'Projects');
 const shotsDir = path.resolve(process.argv[2] || path.join(tmp, 'screenshots'));
@@ -99,39 +103,38 @@ process.exit(1);
 
 // Stand-ins for the AI command-line tools, so the test never talks to a real AI service.
 // Asked "how does this run?" they answer the way the real tool does; started on a problem
-// (the Terminal hand-over) they write down what they were told and where.
+// (the hand-over to a terminal) they write down what they were told and where.
+// Each is a small Node script, installed the way it would be on this system: behind a shell
+// script on macOS and Linux, and behind the .cmd file npm writes on Windows.
 const fakeBin = path.join(tmp, 'bin');
-const handedOver = []; // scripts the app wanted to open in Terminal
+const handedOver = []; // scripts the app wanted to open in a terminal
 // A clipboard of the test's own, so whatever you have copied is left alone.
 const board = { text: '', readText: async () => board.text, writeText: async (text) => { board.text = String(text); } };
 
 function makeAssistants() {
-  const answer = (who) => JSON.stringify({
+  const answer = (who) => ({
     framework: 'Python',
     parts: [{ name: 'App', folder: '', command: `python3 from_${who}.py`, setup: '', setupCheck: '', port: 0 }],
     url: '',
     notes: `Made up by the stand-in ${who}.`,
   });
-  const record = (who) => `here="$(dirname "$0")"; printf '%s' "$1" > "$here/${who}-help.txt"; pwd > "$here/${who}-cwd.txt"`;
-  write(path.join(fakeBin, 'claude'), `#!/bin/sh
-if [ "$1" != "-p" ]; then ${record('claude')}; exit 0; fi
-cat <<'JSON'
-{"is_error": false, "result": "ok", "structured_output": ${answer('claude')}}
-JSON
-`);
-  write(path.join(fakeBin, 'codex'), `#!/bin/sh
-if [ "$1" != "exec" ]; then ${record('codex')}; exit 0; fi
-out=""
-while [ $# -gt 0 ]; do
-  if [ "$1" = "--output-last-message" ]; then out="$2"; fi
-  shift
-done
-cat > "$out" <<'JSON'
-${answer('codex')}
-JSON
-`);
-  fs.chmodSync(path.join(fakeBin, 'claude'), 0o755);
-  fs.chmodSync(path.join(fakeBin, 'codex'), 0o755);
+  const record = (who) => `fs.writeFileSync(path.join(__dirname, '${who}-help.txt'), args[0]);
+  fs.writeFileSync(path.join(__dirname, '${who}-cwd.txt'), process.cwd());`;
+  const put = (name, code) => {
+    const script = path.join(fakeBin, `${name}.js`);
+    write(script, `const fs = require('fs');\nconst path = require('path');\nconst args = process.argv.slice(2);\n${code}\n`);
+    if (WINDOWS) {
+      write(path.join(fakeBin, `${name}.cmd`), `@ECHO off\r\nSETLOCAL\r\nSET dp0=%~dp0\r\n"node"  "%dp0%\\${name}.js" %*\r\n`);
+    } else {
+      // Electron itself acts as Node here, so the stand-ins need nothing else installed.
+      write(path.join(fakeBin, name), `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "${script}" "$@"\n`);
+      fs.chmodSync(path.join(fakeBin, name), 0o755);
+    }
+  };
+  put('claude', `if (args[0] !== '-p') { ${record('claude')} process.exit(0); }
+process.stdout.write(${JSON.stringify(JSON.stringify({ is_error: false, result: 'ok', structured_output: answer('claude') }))});`);
+  put('codex', `if (args[0] !== 'exec') { ${record('codex')} process.exit(0); }
+fs.writeFileSync(args[args.indexOf('--output-last-message') + 1], ${JSON.stringify(JSON.stringify(answer('codex')))});`);
 }
 
 // ---------------------------------------------------------------- driver helpers
@@ -231,7 +234,7 @@ async function run() {
   await waitFor('document.readyState === "complete"', 'page loaded');
   await js(PAGE_HELPERS);
 
-  check(main.getTray() && !main.getTray().isEmpty(), 'menu bar icon is created with a real image');
+  check(main.getTray() && !main.getTray().isEmpty(), 'menu bar (tray) icon is created with a real image');
 
   console.log('Empty state');
   await waitFor('!!document.querySelector(".welcome")', 'welcome screen');
@@ -262,12 +265,15 @@ async function run() {
   await shot('04-running');
 
   // By now macOS has placed the icon; with one project running it also shows the count "1".
-  const idleWidth = 32;
-  const trayBounds = main.getTray().bounds();
-  // With more than one display, the menu bar can sit left of the main one, at a negative position.
-  const onADisplay = screen.getAllDisplays().some((d) => trayBounds.x >= d.bounds.x && trayBounds.x < d.bounds.x + d.bounds.width);
-  check(trayBounds.height > 0 && onADisplay, `menu bar icon is on screen (x=${trayBounds.x})`);
-  check(trayBounds.width > idleWidth, `menu bar icon shows the running count next to it (width ${trayBounds.width})`);
+  // Linux does not say where a tray icon is, and Windows puts no count next to it.
+  if (process.platform !== 'linux') {
+    const idleWidth = 32;
+    const trayBounds = main.getTray().bounds();
+    // With more than one display, the menu bar can sit left of the main one, at a negative position.
+    const onADisplay = screen.getAllDisplays().some((d) => trayBounds.x >= d.bounds.x && trayBounds.x < d.bounds.x + d.bounds.width);
+    check(trayBounds.height > 0 && onADisplay, `menu bar icon is on screen (x=${trayBounds.x})`);
+    if (process.platform === 'darwin') check(trayBounds.width > idleWidth, `menu bar icon shows the running count next to it (width ${trayBounds.width})`);
+  }
 
   console.log('Run a Python project that needs setup first');
   await select('inventory-api');
@@ -276,7 +282,7 @@ async function run() {
   await waitFor('document.querySelector(".lamp.is-large").dataset.status === "setup"', 'setting up');
   await shot('06-setting-up');
   await waitFor('!!window.__t.find(".head-actions .button", "Open localhost:' + PORTS.inventory + '")', 'python server up after setup', 120000);
-  check(fs.existsSync(path.join(projectsDir, 'inventory-api', '.venv', 'bin', 'python')), 'setup created the virtual environment');
+  check(fs.existsSync(path.join(projectsDir, 'inventory-api', '.venv', ...platform.venvPythonParts())), 'setup created the virtual environment');
   check(await portOpen(PORTS.inventory), 'python server answers');
   await shot('07-python-running');
 
@@ -309,22 +315,32 @@ async function run() {
   check(await js('window.__t.click(".callout [data-help]")'), 'click Get help');
   await waitFor('!document.querySelector("#menu").hidden', 'help menu open');
   const helpLabels = await js(menuLabelsNow);
-  check(helpLabels.join('|') === 'Ask Claude for help in Terminal|Ask Codex for help in Terminal|Copy a help request for any AI',
+  check(helpLabels.join('|') === `Ask Claude for help in ${WORDS.terminal}|Ask Codex for help in ${WORDS.terminal}|Copy a help request for any AI`,
     `the help menu lists each assistant and the copy option (${helpLabels.join(' | ')})`);
   await shot('11b-help-menu');
-  check(await js('window.__t.click(".menu-item", "Ask Codex for help in Terminal")'), 'choose Codex in Terminal');
+  check(await js(`window.__t.click(".menu-item", "Ask Codex for help in ${WORDS.terminal}")`), 'choose Codex in a terminal');
   const handDeadline = Date.now() + 5000;
   while (!handedOver.length && Date.now() < handDeadline) await sleep(50);
-  check(handedOver.length === 1 && /Ask Codex\.command$/.test(handedOver[0] || ''), 'the app prepared one hand-over script for Terminal');
+  const scriptName = `Ask Codex.${{ darwin: 'command', win32: 'ps1' }[process.platform] || 'sh'}`;
+  check(handedOver.length === 1 && path.basename(handedOver[0] || '') === scriptName, 'the app prepared one hand-over script for the terminal');
   if (handedOver.length) {
-    // Run the script the way Terminal would, against the stand-in, and read what it was told.
-    execFileSync('/bin/zsh', [handedOver[0]], { stdio: 'ignore' });
+    // Run the script the way the terminal would, against the stand-in, and read what it was told.
+    if (WINDOWS) {
+      const { file, args } = terminal.powershellLaunch(fs.readFileSync(handedOver[0], 'utf8'));
+      spawnSync(file, args, { stdio: 'ignore' });
+      // The assistant opens in a window of its own, so it may take a moment.
+      const deadline = Date.now() + 30000;
+      while (!fs.existsSync(path.join(fakeBin, 'codex-cwd.txt')) && Date.now() < deadline) await sleep(200);
+      await sleep(300);
+    } else {
+      execFileSync(process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh', [handedOver[0]], { stdio: 'ignore' });
+    }
     const told = fs.readFileSync(path.join(fakeBin, 'codex-help.txt'), 'utf8');
     const where = fs.readFileSync(path.join(fakeBin, 'codex-cwd.txt'), 'utf8').trim();
     check(told.includes('node crash.js') || told.includes('npm run dev'), 'the assistant is told how the project is started');
     check(told.includes('Missing required environment variable DATABASE_URL'), 'the assistant is given the error output');
     check(told.includes('exit code 1'), 'and the exit code');
-    check(fs.realpathSync(where) === fs.realpathSync(path.join(projectsDir, 'broken-thing')), 'the assistant starts inside the project folder');
+    check(fs.realpathSync.native(where) === fs.realpathSync.native(path.join(projectsDir, 'broken-thing')), 'the assistant starts inside the project folder');
   }
   check(await js('window.__t.click(".callout [data-help]")'), 'open Get help again');
   check(await js('window.__t.click(".menu-item", "Copy a help request for any AI")'), 'choose Copy a help request');
@@ -400,7 +416,7 @@ async function run() {
   await select('chat-app');
   check(await js('window.__t.click(".head-actions .button[aria-haspopup=menu]")'), 'open More');
   await waitFor('!document.querySelector("#menu").hidden', 'menu open');
-  check((await js(menuLabelsNow)).includes('Ask Claude for help in Terminal'), 'the More menu offers AI help too');
+  check((await js(menuLabelsNow)).includes(`Ask Claude for help in ${WORDS.terminal}`), 'the More menu offers AI help too');
   await shot('13-more-menu');
   check(await js('window.__t.click(".menu-item", "Edit how it runs")'), 'choose Edit');
   await waitFor('!!document.querySelector("#editor[open]")', 'editor open');

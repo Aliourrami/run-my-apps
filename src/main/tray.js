@@ -1,5 +1,6 @@
 'use strict';
-// The menu bar icon: start a project in one click, or stop / open a running one.
+// The menu bar icon (on Windows and Linux, the icon in the tray near the clock):
+// start a project in one click, or stop / open a running one.
 
 const { Tray, Menu, nativeImage } = require('electron');
 
@@ -69,25 +70,35 @@ function buildMenu(projects, actions, login) {
 
 /**
  * @param {object} options
- * @param {string} options.iconPath            template PNG for the menu bar
+ * @param {string} options.iconPath            template PNG for the macOS menu bar, .ico on Windows, PNG on Linux
  * @param {() => object[]} options.getProjects projects with their `runtime`
  * @param {object} options.actions             see buildMenu
  * @param {() => {supported: boolean, enabled: boolean}} options.loginItem
  */
 function createTray({ iconPath, getProjects, actions, loginItem }) {
+  const mac = process.platform === 'darwin';
   const image = nativeImage.createFromPath(iconPath);
-  image.setTemplateImage(true);
+  if (mac) image.setTemplateImage(true);
   const tray = new Tray(image);
   tray.setToolTip('Run My Apps');
+  // Windows opens the menu on a right-click only; a left-click should open it too.
+  if (process.platform === 'win32') tray.on('click', () => tray.popUpContextMenu());
 
   function update() {
     const { title, template } = buildMenu(getProjects(), actions, loginItem());
-    tray.setTitle(title);
+    // Only the macOS menu bar has room for a number next to the icon; elsewhere it goes in the tooltip.
+    if (mac) tray.setTitle(title);
+    else tray.setToolTip(title ? `Run My Apps: ${title.trim()} running` : 'Run My Apps');
     tray.setContextMenu(Menu.buildFromTemplate(template));
   }
 
+  /** A short message from the icon (Windows only; elsewhere nothing happens). */
+  function notice(title, content) {
+    if (process.platform === 'win32') tray.displayBalloon({ title, content, iconType: 'info' });
+  }
+
   update();
-  return { update, destroy: () => tray.destroy(), isEmpty: () => image.isEmpty(), bounds: () => tray.getBounds() };
+  return { update, notice, destroy: () => tray.destroy(), isEmpty: () => image.isEmpty(), bounds: () => tray.getBounds() };
 }
 
 module.exports = { createTray, buildMenu };

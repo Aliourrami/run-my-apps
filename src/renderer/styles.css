@@ -105,6 +105,9 @@ code, .mono { font-family: var(--font-mono); }
   flex: none;
   -webkit-app-region: drag;
 }
+/* Windows and Linux keep their own title bar, so there are no window buttons to make room for. */
+body[data-platform="win32"] .sidebar-drag,
+body[data-platform="linux"] .sidebar-drag { height: 12px; }
 
 .sidebar-tools {
   display: flex;

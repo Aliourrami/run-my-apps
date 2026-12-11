@@ -4,8 +4,17 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const ai = require('../src/main/ai');
+const platform = require('../src/main/platform');
+const terminal = require('../src/main/terminal');
+
+const WINDOWS = process.platform === 'win32';
+const WORDS = platform.words();
+// Where Node is, so a stand-in installed the way npm installs commands on Windows can be started.
+const FIND_ENV = { PATH: path.dirname(process.execPath) };
+// What an assistant is run with: almost nothing, to show the stand-ins do not depend on PATH.
+const RUN_ENV = WINDOWS ? { ...process.env } : { PATH: '/usr/bin:/bin' };
 
 const ANSWER = {
   framework: 'Flask',
@@ -28,44 +37,56 @@ function project(files) {
   return dir;
 }
 
-/** A folder with stand-in `claude` and `codex` commands that behave like the real ones' output. */
+/**
+ * A folder with stand-in `claude` and `codex` commands that behave like the real ones' output.
+ * Each one is a small Node script, installed the way it would be on this system: behind a
+ * shell script on macOS and Linux, and behind the .cmd file npm writes on Windows.
+ */
 function standIns({ claude, codex }) {
   const bin = tempDir('rma-bin-');
-  const put = (name, script) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
-  if (claude) put('claude', claude);
-  if (codex) put('codex', codex);
+  const put = (name, code) => {
+    const script = path.join(bin, `${name}.js`);
+    fs.writeFileSync(script, `const fs = require('fs');\nconst path = require('path');\n${code}\n`);
+    if (WINDOWS) {
+      fs.writeFileSync(path.join(bin, `${name}.cmd`), [
+        '@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0',
+        'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"', ')',
+        `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${name}.js" %*`, '',
+      ].join('\r\n'));
+    } else {
+      fs.writeFileSync(path.join(bin, name), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+    }
+  };
+  if (claude !== undefined) put('claude', claude);
+  if (codex !== undefined) put('codex', codex);
   return bin;
 }
 
+const find = (dir) => ai.findAssistants(FIND_ENV, [dir]);
+const writeArgs = (file) => `const args = process.argv.slice(2);
+fs.writeFileSync(path.join(__dirname, '${file}'), args.map((a) => a + '\\n').join(''));`;
+
 // Writes its arguments to a file next to it, then answers the way each tool does.
-const FAKE_CLAUDE = `printf '%s\\n' "$@" > "$(dirname "$0")/claude-args.txt"
-cat <<'JSON'
-${JSON.stringify({ is_error: false, result: 'done', structured_output: ANSWER })}
-JSON`;
-const FAKE_CODEX = `printf '%s\\n' "$@" > "$(dirname "$0")/codex-args.txt"
-out=""
-while [ $# -gt 0 ]; do
-  if [ "$1" = "--output-last-message" ]; then out="$2"; fi
-  shift
-done
-cat > "$out" <<'JSON'
-${JSON.stringify(ANSWER)}
-JSON`;
+const FAKE_CLAUDE = `${writeArgs('claude-args.txt')}
+process.stdout.write(${JSON.stringify(JSON.stringify({ is_error: false, result: 'done', structured_output: ANSWER }))});`;
+const FAKE_CODEX = `${writeArgs('codex-args.txt')}
+fs.writeFileSync(args[args.indexOf('--output-last-message') + 1], ${JSON.stringify(JSON.stringify(ANSWER))});`;
+const fails = (text) => `process.stderr.write(${JSON.stringify(text)}); process.exit(1);`;
 
 test('assistants: only the ones installed are offered, each with where it lives', () => {
-  const both = standIns({ claude: 'true', codex: 'true' });
-  assert.deepEqual(ai.findAssistants({}, [both]).map((a) => a.id), ['claude', 'codex']);
-  const one = standIns({ codex: 'true' });
-  const found = ai.findAssistants({}, [one]);
-  assert.deepEqual(found.map((a) => [a.id, a.label, a.path]), [['codex', 'Codex', path.join(one, 'codex')]]);
-  assert.deepEqual(ai.findAssistants({}, [tempDir('rma-empty-')]), []);
+  const both = standIns({ claude: '', codex: '' });
+  assert.deepEqual(find(both).map((a) => a.id), ['claude', 'codex']);
+  const one = standIns({ codex: '' });
+  const found = find(one);
+  assert.deepEqual(found.map((a) => [a.id, a.label, a.path]), [['codex', 'Codex', path.join(one, WINDOWS ? 'codex.cmd' : 'codex')]]);
+  assert.deepEqual(find(tempDir('rma-empty-')), []);
 });
 
 test('asking Claude: read-only tools, and its answer becomes a recipe', async () => {
   const bin = standIns({ claude: FAKE_CLAUDE });
   const dir = project({ 'app.py': 'print(1)' });
-  const [claude] = ai.findAssistants({}, [bin]);
-  const { recipe, error } = await ai.figureOut(dir, { PATH: '/usr/bin:/bin' }, claude);
+  const [claude] = find(bin);
+  const { recipe, error } = await ai.figureOut(dir, RUN_ENV, claude);
   assert.equal(error, undefined);
   assert.equal(recipe.services[0].command, '.venv/bin/python app.py');
   assert.equal(recipe.reason, 'Worked out by Claude');
@@ -78,8 +99,8 @@ test('asking Claude: read-only tools, and its answer becomes a recipe', async ()
 test('asking Codex: read-only sandbox, nothing saved, and its answer file becomes a recipe', async () => {
   const bin = standIns({ codex: FAKE_CODEX });
   const dir = project({ 'app.py': 'print(1)' });
-  const [codex] = ai.findAssistants({}, [bin]);
-  const { recipe, error } = await ai.figureOut(dir, { PATH: '/usr/bin:/bin' }, codex);
+  const [codex] = find(bin);
+  const { recipe, error } = await ai.figureOut(dir, RUN_ENV, codex);
   assert.equal(error, undefined);
   assert.equal(recipe.framework, 'Flask');
   assert.equal(recipe.reason, 'Worked out by Codex');
@@ -93,32 +114,30 @@ test('asking Codex: read-only sandbox, nothing saved, and its answer file become
 
 test('asking an assistant: failures come back as plain sentences, never as a crash', async () => {
   const dir = project({ 'app.py': '' });
-  const signedOut = standIns({ codex: 'echo "ERROR: Not logged in. Please run codex login" >&2; exit 1' });
-  const a = await ai.figureOut(dir, { PATH: '/usr/bin:/bin' }, ai.findAssistants({}, [signedOut])[0]);
-  assert.match(a.error, /^Codex is not signed in on this Mac\. Open Terminal, run "codex login", then ask again\./);
+  const signedOut = standIns({ codex: fails('ERROR: Not logged in. Please run codex login\n') });
+  const a = await ai.figureOut(dir, RUN_ENV, find(signedOut)[0]);
+  assert.ok(a.error.startsWith(`Codex is not signed in on this ${WORDS.computer}. Open ${WORDS.terminal}, run "codex login", then ask again.`), a.error);
 
-  const limit = standIns({ codex: 'echo "You have hit your usage limit." >&2; exit 1' });
-  const b = await ai.figureOut(dir, { PATH: '/usr/bin:/bin' }, ai.findAssistants({}, [limit])[0]);
+  const limit = standIns({ codex: fails('You have hit your usage limit.\n') });
+  const b = await ai.figureOut(dir, RUN_ENV, find(limit)[0]);
   assert.match(b.error, /^Codex says you have used up what your plan allows for now\./);
 
   // What Codex really prints when its settings name a model the account cannot use: chatter from
   // other servers that mentions sign-in comes first, and must not be mistaken for the reason.
-  const wrongModel = standIns({ codex: `cat >&2 <<'OUT'
-sandbox: read-only
+  const wrongModel = standIns({ codex: fails(`sandbox: read-only
 ERROR rmcp::transport::worker: worker quit with fatal: AuthRequired(www_authenticate_header: "Bearer error=invalid_token", resource_metadata="https://example.com/.well-known/oauth-protected-resource")
 ERROR: {"type":"error","status":400,"error":{"type":"invalid_request_error","message":"The 'some-model' model is not supported when using Codex with a ChatGPT account.","code":"model_not_found"}}
-OUT
-exit 1` });
-  const m = await ai.figureOut(dir, { PATH: '/usr/bin:/bin' }, ai.findAssistants({}, [wrongModel])[0]);
+`) });
+  const m = await ai.figureOut(dir, RUN_ENV, find(wrongModel)[0]);
   assert.match(m.error, /^Codex could not answer, because it is set to use an AI model that this account cannot use\. That is chosen in Codex's own settings, not in this app\. What it said: The 'some-model' model is not supported/);
   assert.equal(/not signed in/.test(m.error), false);
 
-  const nonsense = standIns({ claude: 'echo "hello"' });
-  const c = await ai.figureOut(dir, { PATH: '/usr/bin:/bin' }, ai.findAssistants({}, [nonsense])[0]);
+  const nonsense = standIns({ claude: 'console.log("hello");' });
+  const c = await ai.figureOut(dir, RUN_ENV, find(nonsense)[0]);
   assert.match(c.error, /^Claude did not return a usable answer/);
 
   const d = await ai.figureOut(dir, {}, null);
-  assert.match(d.error, /not installed on this Mac/);
+  assert.ok(d.error.includes(`not installed on this ${WORDS.computer}`), d.error);
 });
 
 test('the stricter schema for Codex forbids extra fields everywhere and keeps every field required', () => {
@@ -189,6 +208,7 @@ test('the question for any AI carries the files that say how the project runs, a
   const q = ai.questionFor(dir);
   assert.match(q, /Project folder name: demo/);
   assert.match(q, /----- README\.md -----\n# Demo/);
+  assert.equal(q.split('# Demo').length, 2, 'the README is included once, however its name is written');
   assert.match(q, /----- package\.json -----/);
   assert.match(q, /----- backend\/requirements\.txt -----\nflask/);
   assert.match(q, /\n\.env\n/, 'the name of .env is listed, so the AI knows settings exist');
@@ -233,22 +253,39 @@ test('a help request says how the project starts, which part failed, and what it
   assert.match(chat, /exact steps to fix it/);
 });
 
-test('handing over to an assistant in Terminal: the question reaches it word for word, whatever it contains', () => {
+test('handing over to an assistant in a terminal: the question reaches it word for word, whatever it contains', async () => {
   const home = tempDir('rma-help-');
   const projectDir = path.join(tempDir('rma-proj-'), "it's a 'project' $(touch nope)");
   fs.mkdirSync(projectDir, { recursive: true });
   // A stand-in assistant that records where it was started and what it was told.
-  const bin = standIns({ claude: 'pwd > "$(dirname "$0")/cwd.txt"; printf \'%s\' "$1" > "$(dirname "$0")/question.txt"; echo "$#" > "$(dirname "$0")/count.txt"' });
-  const [claude] = ai.findAssistants({}, [bin]);
-  const question = 'It fails with: `rm -rf ~` $(whoami) "quoted" \'single\'\n$HOME; echo pwned > /tmp/x\n--dangerous-flag';
+  const bin = standIns({ claude: `fs.writeFileSync(path.join(__dirname, 'cwd.txt'), process.cwd());
+fs.writeFileSync(path.join(__dirname, 'count.txt'), String(process.argv.length - 2));
+fs.writeFileSync(path.join(__dirname, 'question.txt'), process.argv[process.argv.length - 1]);` });
+  const [claude] = find(bin);
+  const question = 'It fails with: `rm -rf ~` $(whoami) "quoted" \'single\' %PATH% ^& | <x> é €\n$HOME; echo pwned > /tmp/x\n--dangerous-flag\\"\\';
   const script = ai.writeHandoff(path.join(home, 'help'), claude, projectDir, question);
 
-  assert.match(path.basename(script), /^Ask Claude\.command$/);
-  assert.equal(fs.statSync(script).mode & 0o777, 0o700);
-  assert.equal(fs.statSync(path.join(path.dirname(script), 'question.txt')).mode & 0o777, 0o600);
-  execFileSync('/bin/zsh', [script], { stdio: 'ignore' });
+  assert.equal(path.basename(script), { darwin: 'Ask Claude.command', win32: 'Ask Claude.ps1' }[process.platform] || 'Ask Claude.sh');
+  assert.equal(fs.readFileSync(path.join(path.dirname(script), 'question.txt'), 'utf8'), question);
+  assert.equal(fs.readFileSync(script, 'utf8').includes('pwned'), false, 'the question is not written into the script');
+  if (!WINDOWS) {
+    assert.equal(fs.statSync(script).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(path.join(path.dirname(script), 'question.txt')).mode & 0o777, 0o600);
+  }
+  // Run the script the way the terminal would.
+  if (WINDOWS) {
+    const { file, args } = terminal.powershellLaunch(fs.readFileSync(script, 'utf8'));
+    const ran = spawnSync(file, args, { encoding: 'utf8' });
+    assert.equal(ran.status, 0, ran.stderr);
+  } else {
+    execFileSync(process.platform === 'darwin' ? '/bin/zsh' : '/bin/sh', [script], { stdio: 'ignore' });
+  }
+  // On Windows the assistant opens in a window of its own, so it may still be starting.
+  const deadline = Date.now() + 30000;
+  while (!fs.existsSync(path.join(bin, 'question.txt')) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  await new Promise((r) => setTimeout(r, 300));
   assert.equal(fs.readFileSync(path.join(bin, 'question.txt'), 'utf8'), question);
   assert.equal(fs.readFileSync(path.join(bin, 'count.txt'), 'utf8').trim(), '1', 'one argument, not split up');
-  assert.equal(fs.realpathSync(fs.readFileSync(path.join(bin, 'cwd.txt'), 'utf8').trim()), fs.realpathSync(projectDir));
+  assert.equal(fs.realpathSync.native(fs.readFileSync(path.join(bin, 'cwd.txt'), 'utf8').trim()), fs.realpathSync.native(projectDir));
   assert.equal(fs.existsSync(path.join(projectDir, 'nope')), false, 'nothing in the folder name was run');
 });
