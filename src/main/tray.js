@@ -30,8 +30,9 @@ function buildMenu(projects, actions, login) {
   });
   for (const p of active) {
     const submenu = [];
-    if (p.runtime.url) {
-      submenu.push({ label: `Open ${hostOf(p.runtime.url)}`, click: () => actions.openUrl(p.runtime.url) });
+    // The address the Open button uses, then the other way to the same project.
+    for (const url of [p.runtime.openUrl, p.runtime.otherUrl].filter(Boolean)) {
+      submenu.push({ label: `Open ${hostOf(url)}`, click: () => actions.openUrl(url) });
     }
     submenu.push(
       { label: 'Show Output', click: () => actions.show(p.id) },
