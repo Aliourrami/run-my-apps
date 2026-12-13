@@ -15,6 +15,7 @@ const { scanFolder } = require('./scan');
 const { resolveShellEnv, fallbackEnv } = require('./shellenv');
 const ai = require('./ai');
 const { createTray } = require('./tray');
+const { NameRouter, assignNames, cleanLocalName, localTarget, opensWithName, askedAsLocalhost, wantsPort, SUFFIX } = require('./names');
 const terminal = require('./terminal');
 const platform = require('./platform');
 
@@ -29,6 +30,8 @@ let win = null;
 let tray = null;
 let store = null;
 let runner = null;
+let router = null;       // answers http://<name>.localhost while projects run (see names.js)
+let routerIdle = null;   // timer that frees the router's port once nothing runs any more
 let shellEnv = fallbackEnv();
 let quitting = false;
 let pushTimer = null;
@@ -61,14 +64,32 @@ function needsSetup(project, service) {
   return !fs.existsSync(path.resolve(project.path, service.cwd || '', service.setupCheck));
 }
 
+const localNamesOn = () => store.setting('localNames', true) !== false;
+
+/**
+ * The ways to open a running project: its own address ("localhost:5173") and, through
+ * the router, its name ("shop.localhost"). `openUrl` is the one the Open button uses.
+ */
+function addressesOf(project, runtime, label) {
+  const target = localTarget(runtime.url);
+  if (!target || !localNamesOn() || !router.port || target.port === router.port) return { openUrl: runtime.url, otherUrl: '' };
+  const named = `http://${label}${SUFFIX}${router.port === 80 ? '' : `:${router.port}`}${target.path}`;
+  return opensWithName(project) ? { openUrl: named, otherUrl: runtime.url } : { openUrl: runtime.url, otherUrl: named };
+}
+
 /** A project plus everything the window needs to draw it. */
 function projectPayload(project) {
+  const label = assignNames(store.list()).get(project.id) || '';
+  const runtime = runner.snapshot(project);
   return {
     ...project,
+    // The name in use now, and whether Open goes there: what the editor shows.
+    currentName: label,
+    opensWithName: opensWithName(project),
     displayPath: displayPath(project.path),
     missing: !isDir(project.path),
     services: project.services.map((s) => ({ ...s, needsSetup: needsSetup(project, s) })),
-    runtime: runner.snapshot(project),
+    runtime: { ...runtime, ...addressesOf(project, runtime, label) },
   };
 }
 
@@ -100,6 +121,7 @@ function statePayload() {
     documentsLabel: displayPath(app.getPath('documents')),
     // The words for this computer: "Show in Finder" or "Show in File Explorer", "Terminal" or "a terminal window".
     system: WORDS,
+    localNames: localNamesOn(),
   };
 }
 
@@ -135,9 +157,12 @@ function openExternalUrl(url) {
 
 // ---------------------------------------------------------------- project actions
 
-function startProject(id) {
+async function startProject(id) {
   const project = store.get(id);
-  if (project) runner.start(project);
+  if (!project) return;
+  // A project that needs the router's port gets it. The router comes back on another one.
+  if (router.port && wantsPort(project, router.port)) await router.stop();
+  runner.start(project);
 }
 
 function stopProject(id) {
@@ -148,7 +173,50 @@ async function restartProject(id) {
   const project = store.get(id);
   if (!project) return;
   await runner.stop(id, project);
-  runner.start(project);
+  await startProject(id);
+}
+
+// ---------------------------------------------------------------- local names
+
+/** What the router asks for every request: which project has this name, and where is it? */
+function projectNamed(label) {
+  for (const [id, name] of assignNames(store.list())) {
+    if (name !== label) continue;
+    const project = store.get(id);
+    const { status, url } = runner.snapshot(project);
+    const target = localTarget(url);
+    return { name: project.name, status, port: target ? target.port : null, asLocalhost: askedAsLocalhost(project) };
+  }
+  return null;
+}
+
+/**
+ * Listens only while a project with a web address runs. Port 80 is one that other
+ * programs (Apache, XAMPP, Docker) like to have, so it is not kept for nothing. A few
+ * seconds' grace keeps open pages working through a restart.
+ */
+async function syncRouter() {
+  const busy = () => runner.busyProjectIds().map((id) => store.get(id)).filter(Boolean);
+  const needed = localNamesOn() && busy().some((p) => localTarget(runner.snapshot(p).url) || p.services.some((s) => s.port));
+  if (needed) {
+    clearTimeout(routerIdle);
+    routerIdle = null;
+    if (router.port) return;
+    if (!await router.start((candidate) => busy().some((p) => wantsPort(p, candidate)))) return;
+    pushState();
+    syncRouter(); // the project may have stopped in the meantime
+  } else if (!localNamesOn()) {
+    await router.stop();
+    pushState();
+  } else if (router.port && !routerIdle) {
+    routerIdle = setTimeout(() => { routerIdle = null; router.stop(); }, 5000);
+  }
+}
+
+function setLocalNames(enabled) {
+  store.setSetting('localNames', !!enabled);
+  syncRouter();
+  pushState();
 }
 
 // ---------------------------------------------------------------- window
@@ -201,6 +269,10 @@ function refreshAppMenu() {
     label: 'Open at Login', type: 'checkbox', checked: login.enabled,
     click: (item) => setOpenAtLogin(item.checked),
   }, { type: 'separator' }] : [];
+  const localNames = [{
+    label: 'Use Local Names (project.localhost)', type: 'checkbox', checked: !store || localNamesOn(),
+    click: (item) => setLocalNames(item.checked),
+  }, { type: 'separator' }];
   const template = [
     // On a Mac the first menu is the app's own; elsewhere its items move to File and Help.
     ...(MAC ? [{
@@ -209,6 +281,7 @@ function refreshAppMenu() {
         { role: 'about' },
         { type: 'separator' },
         ...openAtLogin,
+        ...localNames,
         { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
         { type: 'separator' },
         { role: 'quit' },
@@ -222,7 +295,7 @@ function refreshAppMenu() {
         { type: 'separator' },
         { label: 'Find a Project', accelerator: 'CmdOrCtrl+F', click: menuAction('find') },
         { type: 'separator' },
-        ...(MAC ? [] : openAtLogin),
+        ...(MAC ? [] : [...openAtLogin, ...localNames]),
         { role: 'close' },
         ...(MAC ? [] : [{ role: 'quit' }]),
       ],
@@ -306,6 +379,9 @@ function registerHandlers() {
   handle('project:save', (project) => {
     if (!project || typeof project !== 'object' || typeof project.path !== 'string') throw new Error('Invalid project');
     if (!isDir(project.path)) throw new Error(`Folder not found: ${project.path}`);
+    const wanted = cleanLocalName(project.localName);
+    const holder = wanted && store.list().find((p) => p.id !== project.id && p.localName === wanted);
+    if (holder) throw new Error(`${wanted}${SUFFIX} is already the local name of “${holder.name}”. Choose another one.`);
     const saved = store.upsert(project);
     pushState();
     return projectPayload(saved);
@@ -459,7 +535,9 @@ async function boot() {
   }
   runner = new Runner({ getEnv: () => shellEnv });
 
-  runner.on('state', () => pushState());
+  router = new NameRouter({ find: projectNamed });
+
+  runner.on('state', () => { pushState(); syncRouter(); });
   runner.on('log', (projectId, serviceId, text) => send('log', projectId, serviceId, text));
   runner.on('reset', (projectId, serviceId) => send('log:reset', projectId, serviceId));
 
@@ -557,4 +635,5 @@ module.exports = {
   getRunner: () => runner,
   getStore: () => store,
   getTray: () => tray,
+  getRouter: () => router,
 };

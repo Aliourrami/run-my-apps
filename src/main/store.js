@@ -4,6 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { newId } = require('./detect');
+const { cleanLocalName } = require('./names');
 
 // Generous upper limits, so that a damaged or hostile file cannot make the list unusable.
 const MAX_PARTS = 12;
@@ -48,6 +49,10 @@ function cleanProject(p) {
     services,
     // Only web addresses are ever opened.
     url: /^https?:\/\//i.test(url) ? url : '',
+    // The name before ".localhost". Empty means one made from the project's title.
+    localName: cleanLocalName(text(p.localName, 500)),
+    // Whether Open uses that name. null means the user has not said (see opensWithName).
+    useLocalName: typeof p.useLocalName === 'boolean' ? p.useLocalName : null,
     notes: text(p.notes, MAX_NOTES),
     pinned: !!p.pinned,
     uncertain: !!p.uncertain,

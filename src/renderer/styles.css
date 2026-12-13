@@ -856,6 +856,16 @@ body[data-platform="linux"] .sidebar-drag { height: 12px; }
   gap: 8px;
 }
 .field-inline input { flex: 1; min-width: 0; }
+.local-name { align-items: center; gap: 16px; }
+.local-name input[type="checkbox"] { flex: none; }
+.field-suffix {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.field-suffix .mono:last-child { font: 12px/1.5 var(--font-mono); color: var(--muted); }
 
 .part-card {
   margin-bottom: 12px;

@@ -11,6 +11,7 @@ If you have many projects and can never remember whether this one was `npm run d
 - **Finds your projects.** Scan a folder (your Documents folder, or any other) and tick the ones you want. You can also add a single folder by hand.
 - **Works out the run command.** It reads the files that say how a project starts (see the list below). When it is not sure, it says so and asks you to check.
 - **Runs, stops and restarts** each project, shows its output with colours, and gives you an **Open** button for the local address once the project is up.
+- **Gives each project its own address.** Open `http://my-shop.localhost` instead of remembering `localhost:5173`. Nothing to set up. See [Local names](#local-names).
 - **Does the one-time setup for you.** If `node_modules` or the Python virtual environment is missing, it installs first, then runs.
 - **Handles projects with several parts**, such as a backend and a frontend. One Run starts them all, each with its own output.
 - **Lives in the menu bar** (on Windows and Linux, in the tray near the clock). Start, stop or open a project without opening the window. Closing the window keeps your projects running.
@@ -50,6 +51,31 @@ Removing a project only takes it off the list. The app never deletes or changes 
 If your project is not in this list, type the command yourself once, or ask an AI.
 
 The commands come out in the form your system understands. On macOS and Linux they run in your login shell (zsh or bash), the same as in a terminal. On Windows they run in Command Prompt (`cmd.exe`), so a command copied from a README written for macOS or Linux, such as `PORT=3000 npm start` or `./run.sh`, may need changing there.
+
+## Local names
+
+While a project runs, it has an address of its own, made from its name: **My Shop** opens at `http://my-shop.localhost`. The address exists on your computer only. Nobody else can open it, and there is no domain to buy and no system file to change.
+
+Besides being easier to remember, each project gets its own cookies and saved data. On plain `localhost`, all your projects share their cookies, and projects that use the same port share their saved data too.
+
+- **Choose another name** under **Edit how it runs › Local name**.
+- **The localhost address keeps working.** It is in the project's **⋯** menu. Untick **Use it for the Open button** to make it the one Open uses.
+- **Turn local names off** for all projects with **Use Local Names** in the app's menu (in the File menu on Windows and Linux).
+
+When to go back to localhost:
+
+- **A login sends you back to localhost, or refuses.** Sign-in with Google, GitHub, Supabase and others only accepts addresses registered with them. Add the local name there, or use localhost.
+- **Saved data seems to be gone.** Browsers keep data per address, so what a project saved in the browser under `localhost:5173` stays there.
+- **A page works at localhost but not by its name.** Some pages check for themselves that they are opened at `localhost`. The app takes care of the usual ways to write that check (see below), but an unusual one can slip through. Use localhost for that page, and please report it.
+- **A frontend cannot reach its backend.** Many backends accept only the localhost address they were written for. This is why projects with several parts open at localhost until you type a name for them or choose theirs.
+
+How it works: browsers send every address ending in `.localhost` to your own computer. The app listens there, on port 80, and passes each request to the right project. The project is asked as `localhost`, the same as without the app, because many projects answer to nothing else (PHP projects are told the name, since they write it into their links). Pages can also make that check in the browser, as in `location.hostname === 'localhost'`. On their way to the browser, such checks are adjusted to accept the name. Without that, a page might refuse to open, or take itself for the public site and use its live server. The project's files are never changed. The app listens only while a project with a web address runs. When another program already uses port 80 (Apache, XAMPP, Docker), the names get a number: `http://my-shop.localhost:4080`. If such a program has to start while your projects run, turn local names off first, or start it before them.
+
+On Linux, port 80 is usually reserved for the administrator, so names carry the number there too. To allow it without: `sudo sysctl net.ipv4.ip_unprivileged_port_start=80`.
+
+On a Mac, the firewall may ask whether Run My Apps may accept incoming connections. You can answer Deny: local names keep working, and the app refuses other computers either way.
+
+Why `.localhost` and not another ending? It is reserved for your own computer, so browsers treat it as secure, and the camera, copy buttons and the like keep working. `.local` belongs to devices on your network, and browsers turn those features off there. Names such as `my-shop.com` or `my-shop.test` need a change to your system with an administrator password, and a name like `my-shop.com` would hide the real website.
 
 ## Getting help from an AI
 
@@ -144,7 +170,7 @@ What the app does to keep you in control:
 - The exact command is always shown before you run it. Commands that are guesses, that come from a README, or that reach outside the project folder are marked for you to check first.
 - Nothing starts by itself. Adding a project, scanning a folder or asking an AI never runs anything.
 - Each part runs inside its own project folder. A part that points outside it is refused.
-- The app makes no network connections of its own. There is no account, no tracking and no automatic update. It only checks ports on your own computer to see whether a project is up.
+- The app makes no connections to the internet. There is no account, no tracking and no automatic update. It only connects to ports on your own computer, to see whether a project is up and to serve its local name. Connections from other computers are refused.
 - The window shows only the app's own page. It cannot load web pages, open other windows, or use the camera, microphone or location.
 - Your project list is stored on your computer only, in your own user account's settings folder.
 
@@ -173,6 +199,8 @@ Where things are:
 - `src/main/detect.js` works out how a project runs. To support a new kind of project, add a detector there and a test in `test/detect.test.js`.
 - `src/main/ai.js` holds the AI help. To support another command-line assistant, add an entry to `ASSISTANTS`.
 - `src/main/runner.js` starts and stops processes.
+- `src/main/names.js` gives projects their local names and passes requests on to them.
+- `src/main/pagechecks.js` makes pages that accept only localhost accept their local name.
 - `src/main/platform.js` holds what differs between macOS, Windows and Linux; `src/main/terminal.js` opens terminal windows.
 - `src/renderer/` is the window.
 

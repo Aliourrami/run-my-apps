@@ -74,12 +74,17 @@
     toastTimer = setTimeout(() => { el.hidden = true; }, error ? 7000 : 3200);
   }
 
+  /** The message of a failed API call, without the technical words around it. */
+  function plainError(err) {
+    return String(err && err.message ? err.message : err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+  }
+
   /** Runs an API call and shows a toast instead of failing silently. */
   async function attempt(promise) {
     try {
       return await promise;
     } catch (err) {
-      toast(String(err && err.message ? err.message : err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ''), { error: true });
+      toast(plainError(err), { error: true });
       return undefined;
     }
   }
@@ -89,7 +94,7 @@
   // `assistants` are the AI tools found on this computer that the app can ask by itself: [{ id, label }].
   // `system` holds the words for this computer, such as "Mac" and "Show in Finder" (see platform.js).
   const state = {
-    projects: [], assistants: [], documentsPath: '', documentsLabel: '~/Documents', loaded: false,
+    projects: [], assistants: [], localNames: true, documentsPath: '', documentsLabel: '~/Documents', loaded: false,
     system: { id: '', computer: 'computer', terminal: 'a terminal window', showFolder: 'Show in Folder', openTerminal: 'Open a Terminal Window Here' },
   };
   const words = () => state.system;
@@ -300,7 +305,7 @@
     const active = isActive(project.runtime.status);
     const items = [];
     if (active) {
-      if (project.runtime.url) items.push({ label: `Open ${hostOf(project.runtime.url)}`, action: () => api.openUrl(project.runtime.url) });
+      if (project.runtime.openUrl) items.push({ label: `Open ${hostOf(project.runtime.openUrl)}`, action: () => api.openUrl(project.runtime.openUrl) });
       items.push({ label: 'Stop', action: () => attempt(api.stop(project.id)) }, 'separator');
     } else if (!project.missing && project.services.some((s) => s.command)) {
       items.push({ label: 'Run', action: () => attempt(api.start(project.id)) }, 'separator');
@@ -601,11 +606,11 @@
   function actionButtons(project) {
     const status = project.runtime.status;
     const buttons = [];
-    if (project.runtime.url && status !== 'stopping') {
+    if (project.runtime.openUrl && status !== 'stopping') {
       buttons.push(h('button', {
-        class: 'button', type: 'button', title: project.runtime.url,
-        onclick: () => api.openUrl(project.runtime.url),
-      }, `Open ${hostOf(project.runtime.url)}`));
+        class: 'button', type: 'button', title: project.runtime.openUrl,
+        onclick: () => api.openUrl(project.runtime.openUrl),
+      }, `Open ${hostOf(project.runtime.openUrl)}`));
     }
     if (status === 'running') {
       buttons.push(h('button', {
@@ -636,7 +641,9 @@
 
   function moreItems(project) {
     const hasSetup = project.services.some((s) => s.setup);
+    const other = project.runtime.status === 'stopping' ? '' : project.runtime.otherUrl;
     const items = [
+      ...(other ? [{ label: `Open ${hostOf(other)}`, action: () => api.openUrl(other) }, 'separator'] : []),
       { label: project.pinned ? 'Unpin' : 'Pin to top', action: () => togglePin(project) },
       { label: 'Edit how it runs…', action: () => openEditor(project) },
     ];
@@ -831,6 +838,8 @@
       type: source.type,
       framework: source.framework,
       url: source.url || '',
+      localName: source.localName || '',
+      useLocalName: typeof source.useLocalName === 'boolean' ? source.useLocalName : null,
       notes: source.notes || '',
       pinned: !!source.pinned,
       reason: source.reason || '',
@@ -853,6 +862,30 @@
         h('span', { class: 'field-label' }, label),
         input,
         hint ? h('span', { class: 'field-hint' }, hint) : null);
+    }
+
+    /** The project's own name in the browser: shop.localhost instead of localhost:5173. */
+    function nameField() {
+      const many = draft.services.length > 1;
+      const isUsed = () => (draft.useLocalName === null ? !many || !!draft.localName.trim() : draft.useLocalName);
+      return h('div', { class: 'field' },
+        h('label', { class: 'field-label', for: 'local-name' }, 'Local name'),
+        h('div', { class: 'field-inline local-name' },
+          h('span', { class: 'field-suffix' },
+            h('input', {
+              type: 'text', class: 'mono', id: 'local-name', value: draft.localName, spellcheck: false,
+              placeholder: source.currentName || 'made from the name above',
+              oninput: (e) => { draft.localName = e.target.value; $('#use-local-name', editorEl).checked = isUsed(); },
+            }),
+            h('span', { class: 'mono' }, '.localhost')),
+          h('label', {},
+            h('input', { type: 'checkbox', id: 'use-local-name', checked: isUsed(), onchange: (e) => { draft.useLocalName = e.target.checked; } }),
+            ' Use it for the Open button')),
+        h('span', { class: 'field-hint' }, !state.localNames
+          ? 'Local names are turned off in the app’s menu.'
+          : many
+            ? 'An address for the browser on this computer only. Parts that call each other often accept only localhost, so try it before you rely on it.'
+            : 'An address for the browser on this computer only. If a login or saved data is missing there, untick this to go back to localhost.'));
     }
 
     function partCard(part, index) {
@@ -906,6 +939,7 @@
             field('Name', h('input', { type: 'text', value: draft.name, required: true, oninput: bind(draft, 'name') })),
             field('Address to open',
               h('input', { type: 'text', class: 'mono', value: draft.url, placeholder: 'found automatically', spellcheck: false, oninput: bind(draft, 'url') }))),
+          nameField(),
           h('div', { class: 'field' },
             h('span', { class: 'field-label' }, 'Folder'),
             h('div', { class: 'field-inline' },
@@ -1038,8 +1072,13 @@
         draft.notes = draft.notes ? `${draft.notes}\n\n${aiNote}` : aiNote;
       }
       // Saving means the command has been looked at, so it is no longer a guess.
-      const saved = await attempt(api.saveProject({ ...draft, url, uncertain: false }));
-      if (!saved) return;
+      let saved;
+      try {
+        saved = await api.saveProject({ ...draft, url, uncertain: false });
+      } catch (err) {
+        problem = plainError(err); // a toast would sit half hidden behind the sheet
+        return paint();
+      }
       editorEl.close();
       if (mounted && mounted.id === saved.id) mounted.structure = ''; // rebuild, notes may have changed
       selectedId = saved.id;
@@ -1238,7 +1277,7 @@
     if (action === 'run' && !isActive(project.runtime.status)) attempt(api.start(project.id));
     else if (action === 'stop' && isActive(project.runtime.status)) attempt(api.stop(project.id));
     else if (action === 'restart') attempt(api.restart(project.id));
-    else if (action === 'open' && project.runtime.url) api.openUrl(project.runtime.url);
+    else if (action === 'open' && project.runtime.openUrl) api.openUrl(project.runtime.openUrl);
     else if (action === 'finder') api.openFolder(project.id);
     else if (action === 'edit') openEditor(project);
     else if (action === 'pin') togglePin(project);

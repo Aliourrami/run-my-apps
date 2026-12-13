@@ -42,7 +42,17 @@ The window's sandbox relies on the system's process sandbox. On Linux that needs
 
 One environment setting changes how the app behaves: `RUN_MY_APPS_SMOKE_TEST=1` makes it start with an empty, throwaway project list and quit as soon as its window has loaded. The build check uses it, and it does nothing else.
 
-**No network use.** The app has no account, no tracking, no update check and makes no outside connections. It connects only to ports on `localhost` to see whether a project has come up.
+**No network use.** The app has no account, no tracking, no update check and makes no outside connections. It connects only to ports on this computer: to see whether a project has come up, and to pass on requests for its local name.
+
+**Local names are for this computer only.** While a project with a web address runs, the app listens on port 80 (or 4080, or 14080) to serve addresses such as `http://my-shop.localhost`.
+
+- It listens on `127.0.0.1` and `::1`. macOS gives an ordinary app port 80 only when it listens on every address, so there it does that and drops each connection that does not come from this computer, before reading anything from it.
+- It answers only to names of projects in your list. A request with any other `Host` is refused, so a website cannot point a domain of its own at your computer and read a project through it ("DNS rebinding").
+- It asks projects as `localhost`, because many refuse every other `Host` as a protection against the same trick. The protection stays: the check above is made first, by the app. Only a project's own address is translated in `Origin` and `Referer`; the address of any other site is passed on as it is, so a project can still refuse requests that come from elsewhere.
+- Pages and scripts are passed on with one change: a check in them that the address is `localhost` also accepts the project's local name. A page meant for your computer only therefore opens by its name too, which no other computer can use. Data that a page fetches, and the project's files, are not changed.
+- It passes requests only to the port a running project uses, on this computer, and never to another address.
+- Like any program listening on `localhost`, it can be reached by other people logged in to the same computer. They could already open the project's own port.
+- It can be turned off with **Use Local Names** in the app's menu.
 
 **Your data stays on your computer.** The project list, including any settings you type for a project, is kept in one file:
 

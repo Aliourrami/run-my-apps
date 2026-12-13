@@ -143,7 +143,7 @@ test('Menu bar: running projects get Open/Stop, idle ones start with one click',
     stopAll: () => calls.push(['stopAll']), quit: () => {}, setOpenAtLogin: () => {},
   };
   const projects = [
-    { id: 'a', name: 'Alpha', services: [{ command: 'npm run dev' }], runtime: { status: 'running', url: 'http://localhost:3000' } },
+    { id: 'a', name: 'Alpha', services: [{ command: 'npm run dev' }], runtime: { status: 'running', url: 'http://localhost:3000', openUrl: 'http://alpha.localhost/', otherUrl: 'http://localhost:3000' } },
     { id: 'b', name: 'Beta', services: [{ command: 'npm start' }], runtime: { status: 'stopped', url: '' } },
     { id: 'c', name: 'Gamma', services: [{ command: '' }], runtime: { status: 'crashed', url: '' } },
   ];
@@ -151,12 +151,13 @@ test('Menu bar: running projects get Open/Stop, idle ones start with one click',
   const labels = template.map((i) => i.label || '-');
   assert.equal(title, ' 1');
   assert.deepEqual(labels, ['1 project running', '●  Alpha', '-', 'Run a project', 'Beta', '⚠︎ Gamma', '-', 'Stop All', 'Open Run My Apps', 'Open at Login', '-', 'Quit']);
-  assert.deepEqual(template[1].submenu.map((i) => i.label || '-'), ['Open localhost:3000', 'Show Output', '-', 'Restart', 'Stop']);
+  assert.deepEqual(template[1].submenu.map((i) => i.label || '-'), ['Open alpha.localhost', 'Open localhost:3000', 'Show Output', '-', 'Restart', 'Stop']);
 
   template[1].submenu[0].click();
+  template[1].submenu[1].click();
   template[4].click();
   template[5].click(); // no run command: opens the window instead of starting nothing
-  assert.deepEqual(calls, [['open', 'http://localhost:3000'], ['start', 'b'], ['show', 'c']]);
+  assert.deepEqual(calls, [['open', 'http://alpha.localhost/'], ['open', 'http://localhost:3000'], ['start', 'b'], ['show', 'c']]);
 
   const idle = buildMenu(projects.slice(1), actions, { supported: false, enabled: false });
   assert.equal(idle.title, '');

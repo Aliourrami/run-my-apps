@@ -7,6 +7,7 @@
 const { app, clipboard, nativeTheme, screen } = require('electron');
 const { execFileSync, spawnSync } = require('child_process');
 const fs = require('fs');
+const http = require('http');
 const net = require('net');
 const os = require('os');
 const path = require('path');
@@ -40,7 +41,10 @@ console.log();
 console.log('  ' + c('1;32', 'VITE v6.3.1') + '  ' + c(2, 'ready in') + ' ' + c(1, '312 ms'));
 console.log();
 http.createServer((req, res) => {
+  // Answers to its own address only, as careful projects do.
+  if (req.headers.host !== 'localhost:${port}') { res.statusCode = 403; return res.end('wrong address'); }
   console.log(c(2, new Date().toLocaleTimeString()) + ' ' + c(36, 'GET') + ' ' + req.url + ' ' + c(32, '200'));
+  if (req.url === '/admin') { res.setHeader('Content-Type', 'text/html'); return res.end('<script>if (location.hostname !== "localhost") document.title = "Not found"</script>'); }
   res.end('<h1>${title}</h1>');
 }).listen(${port}, () => {
   console.log('  ' + c(32, '➜') + '  ' + c(1, 'Local:') + '   ' + c(36, 'http://localhost:${port}/'));
@@ -206,6 +210,18 @@ function portOpen(port) {
   });
 }
 
+/** What the browser would get for a local name: the page's text, or the error. */
+function openName(host, where = '/') {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port: main.getRouter().port || 1, path: where, headers: { Host: host }, agent: false }, (res) => {
+      let body = '';
+      res.on('data', (c) => { body += c; });
+      res.on('end', () => resolve(`${res.statusCode} ${body}`));
+    });
+    req.on('error', (err) => resolve(err.code));
+  });
+}
+
 async function select(name) {
   check(await js(`window.__t.selectProject(${JSON.stringify(name)})`), `select ${name}`);
   await waitFor(`window.__t.title() === ${JSON.stringify(name)}`, `${name} shown`);
@@ -259,8 +275,13 @@ async function run() {
 
   console.log('Run a Node project');
   check(await js('window.__t.click(".button.is-run")'), 'click Run');
-  await waitFor('!!window.__t.find(".head-actions .button", "Open localhost:' + PORTS.storefront + '")', 'Open button shows the address');
+  await waitFor('!!window.__t.find(".head-actions .button", "Open storefront.localhost")', 'Open button shows the address');
   check(await portOpen(PORTS.storefront), 'the server really answers on its port');
+  console.log(`       local names are served on port ${main.getRouter().port}`);
+  check(await openName('storefront.localhost') === '200 <h1>storefront</h1>', 'its local name shows the same page');
+  check((await openName('storefront.localhost', '/admin')).includes('location.hostname?.replace?.('), 'a page that accepts only localhost learns to accept the name');
+  check((await openName('inventory-api.localhost')).includes('inventory-api is not running'), 'the name of a stopped project says it is not running');
+  check((await openName('example.com')).startsWith('404'), 'any other name is refused');
   await waitFor('document.querySelector(".log").textContent.includes("VITE")', 'output is shown');
   await shot('04-running');
 
@@ -281,13 +302,14 @@ async function run() {
   check(await js('window.__t.click(".button.is-run")'), 'click Run');
   await waitFor('document.querySelector(".lamp.is-large").dataset.status === "setup"', 'setting up');
   await shot('06-setting-up');
-  await waitFor('!!window.__t.find(".head-actions .button", "Open localhost:' + PORTS.inventory + '")', 'python server up after setup', 120000);
+  await waitFor('!!window.__t.find(".head-actions .button", "Open inventory-api.localhost")', 'python server up after setup', 120000);
   check(fs.existsSync(path.join(projectsDir, 'inventory-api', '.venv', ...platform.venvPythonParts())), 'setup created the virtual environment');
   check(await portOpen(PORTS.inventory), 'python server answers');
   await shot('07-python-running');
 
   console.log('A multi-part project');
   await select('chat-app');
+  check(!(await openName('inventory-api.localhost')).includes('not running'), 'a page waiting on the name now finds the project');
   await shot('08-multi-before');
   check(await js('window.__t.click(".button.is-run")'), 'click Run');
   await waitFor('document.querySelectorAll(".part-tab .lamp[data-status=running]").length === 2', 'both parts running', 120000);
@@ -417,6 +439,7 @@ async function run() {
   check(await js('window.__t.click(".head-actions .button[aria-haspopup=menu]")'), 'open More');
   await waitFor('!document.querySelector("#menu").hidden', 'menu open');
   check((await js(menuLabelsNow)).includes(`Ask Claude for help in ${WORDS.terminal}`), 'the More menu offers AI help too');
+  check((await js(menuLabelsNow))[0].startsWith('Open chat-app.localhost'), 'a project with several parts offers its name in the More menu');
   await shot('13-more-menu');
   check(await js('window.__t.click(".menu-item", "Edit how it runs")'), 'choose Edit');
   await waitFor('!!document.querySelector("#editor[open]")', 'editor open');
@@ -424,6 +447,40 @@ async function run() {
   await js('document.querySelector("#editor .sheet-body").scrollTop = 99999');
   await shot('15-editor-bottom');
   check(await js('window.__t.click("#editor .button", "Cancel")'), 'cancel editor');
+
+  console.log('Local names');
+  const type = (selector, value) => js(`(() => { const i = document.querySelector(${JSON.stringify(selector)}); i.value = ${JSON.stringify(value)}; i.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+  const editCurrent = async () => {
+    check(await js('window.__t.click(".head-actions .button[aria-haspopup=menu]") && window.__t.click(".menu-item", "Edit how it runs")'), 'choose Edit');
+    await waitFor('!!document.querySelector("#editor[open]")', 'editor open');
+  };
+  await select('storefront');
+  await editCurrent();
+  check(await js('document.querySelector("#local-name").placeholder === "storefront" && document.querySelector("#use-local-name").checked'), 'the editor shows the automatic name, in use');
+  await type('#local-name', 'http://My Shop.localhost/');
+  await shot('15a-local-name');
+  check(await js('window.__t.click("#editor .button.is-primary")'), 'save a name of one’s own');
+  await waitFor('!!window.__t.find(".head-actions .button", "Open my-shop.localhost")', 'the Open button changes at once, without a restart');
+  check(await openName('my-shop.localhost') === '200 <h1>storefront</h1>', 'the new name works');
+  check((await openName('storefront.localhost')).startsWith('404'), 'the old one no longer does');
+
+  await select('inventory-api');
+  await editCurrent();
+  await type('#local-name', 'my-shop');
+  check(await js('window.__t.click("#editor .button.is-primary")'), 'try to save the same name for another project');
+  await waitFor('window.__t.text(document.querySelector("#editor .callout.is-error") || document.createElement("i")).includes("already the local name of “storefront”")', 'the sheet says who has it');
+  check(await js('window.__t.click("#editor .button", "Cancel")'), 'cancel editor');
+
+  await select('storefront');
+  await editCurrent();
+  await type('#local-name', '');
+  check(await js('document.querySelector("#use-local-name").click() || true'), 'untick the name');
+  check(await js('window.__t.click("#editor .button.is-primary")'), 'save');
+  await waitFor('!!window.__t.find(".head-actions .button", "Open localhost:' + PORTS.storefront + '")', 'the Open button goes back to localhost');
+  await editCurrent();
+  check(await js('document.querySelector("#use-local-name").click() || true'), 'tick it again');
+  check(await js('window.__t.click("#editor .button.is-primary")'), 'save');
+  await waitFor('!!window.__t.find(".head-actions .button", "Open storefront.localhost")', 'and to the name again');
 
   console.log('Pin to top');
   const rowNames = '[...document.querySelectorAll(".row .row-name")].map((el) => window.__t.text(el))';
@@ -531,7 +588,7 @@ async function run() {
   await select('storefront');
   check(await js('window.__t.click(".head-actions .button[aria-label=Restart]")'), 'click Restart');
   await sleep(300);
-  await waitFor('!!window.__t.find(".head-actions .button", "Open localhost:' + PORTS.storefront + '")', 'running again after restart');
+  await waitFor('!!window.__t.find(".head-actions .button", "Open storefront.localhost")', 'running again after restart');
   check(await portOpen(PORTS.storefront), 'server answers after restart');
   check(await js('window.__t.click(".button.is-stop")'), 'click Stop');
   await waitFor('!!document.querySelector(".button.is-run")', 'back to Run');
@@ -546,10 +603,14 @@ async function run() {
   check(still.length === 0, `no fixture server left running${still.length ? ` (still up: ${still.join(', ')})` : ''}`);
   check(main.getRunner().busyProjectIds().length === 0, 'runner reports nothing busy');
 
+  const freeBy = Date.now() + 8000;
+  while (main.getRouter().port && Date.now() < freeBy) await sleep(100);
+  check(main.getRouter().port === null, 'with nothing running, the port of the local names is free again');
+
   console.log('Quit while something runs');
   await select('storefront');
   check(await js('window.__t.click(".button.is-run")'), 'click Run');
-  await waitFor('!!window.__t.find(".head-actions .button", "Open localhost:' + PORTS.storefront + '")', 'running before quit');
+  await waitFor('!!window.__t.find(".head-actions .button", "Open storefront.localhost")', 'running before quit');
   quitWithRunning = true;
 
   console.log(problems.length ? `\n${problems.length} problem(s):\n  - ${problems.join('\n  - ')}` : '\nAll checks passed');
